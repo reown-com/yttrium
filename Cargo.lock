@@ -12050,6 +12050,7 @@ dependencies = [
  "idna",
  "js-sys",
  "log",
+ "p256",
  "psl",
  "reqwest 0.12.28",
  "serde",

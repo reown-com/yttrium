@@ -1,5 +1,6 @@
 use {
     crate::protocol::{
+        statement::StatementJwk,
         types::{
             DappIntent, DappMetadata, Metadata, Mode, PeerRequirement, Role,
         },
@@ -32,6 +33,11 @@ pub struct SignConfig {
     /// Override of `FIRST_LINE_TIMEOUT` (10 s), for tests.
     #[serde(default)]
     pub first_line_timeout_ms: Option<u64>,
+    /// Verify v4, wallet: the identity statement keys to trust, by `kid`,
+    /// replacing the built-in list (crate::protocol::statement), for local
+    /// development and tests.
+    #[serde(default)]
+    pub statement_keys: Option<HashMap<String, StatementJwk>>,
 }
 
 fn default_prefix() -> String {
@@ -322,6 +328,21 @@ pub enum SignEvent {
         method: Option<String>,
         domain: String,
         signed_by: String,
+    },
+    /// Verify v4, wallet: a signed message or proposal whose identity
+    /// statement didn't check out (`reason`: `statement_missing`,
+    /// `statement_malformed`, `statement_unknown_key`,
+    /// `statement_bad_signature`, `statement_expired`,
+    /// `statement_domain_mismatch`, `statement_project_mismatch`,
+    /// `statement_domain_blocked` or `statement_app_key_mismatch`). It was
+    /// delivered, shown as unverified (with any scam warnings). `domain` is
+    /// the App Signature's `iss`.
+    AppStatementInvalid {
+        topic: String,
+        id: Option<i64>,
+        method: Option<String>,
+        domain: Option<String>,
+        reason: String,
     },
     CursorExpired,
     ClockSkew {

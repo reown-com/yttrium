@@ -9,6 +9,7 @@ pub mod ijson;
 pub mod intent;
 pub mod message;
 pub mod replay;
+pub mod statement;
 pub mod types;
 pub mod uri;
 pub mod verify;

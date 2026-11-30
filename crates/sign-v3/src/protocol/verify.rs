@@ -3,8 +3,12 @@
 //! The app's backend signs each outgoing message as a JWT, the
 //! `appSignature`, which the app sends next to the message. The Relay
 //! verifies it against the app's domain and hands the wallet `appMetadata`,
-//! with the JWT verbatim as `appMetadata.appSignature`. The wallet doesn't verify the JWT's
-//! signature: it only checks that the JWT is bound to the message it got.
+//! with the JWT verbatim as `appMetadata.appSignature` and WalletConnect's
+//! signed identity statement as `appMetadata.statement`. The wallet checks
+//! that the JWT is bound to the message it got (`sub`), and takes the app's
+//! identity only from the statement, once the statement and the JWT's
+//! signature check out ([`super::statement`]): never from the Relay's plain
+//! fields, which it then only reads for scam warnings.
 //!
 //! What the claims cover:
 //! - `sub`: base64url, no padding, of SHA-256 over the plaintext JSON-RPC
@@ -26,6 +30,7 @@ use {
     super::{
         encoding::{b64u, from_b64u},
         ijson,
+        statement::{self, StatementInvalid},
     },
     serde::{Deserialize, Serialize},
     serde_json::Value,
@@ -87,6 +92,8 @@ pub struct AppMetadata {
     pub is_verified: Option<bool>,
     pub is_scam: Option<bool>,
     pub is_similar_to: Option<String>,
+    /// WalletConnect's identity statement, verbatim.
+    pub statement: Option<String>,
 }
 
 impl AppMetadata {
@@ -106,13 +113,16 @@ impl AppMetadata {
             is_verified: b("isVerified"),
             is_scam: b("isScam"),
             is_similar_to: s("isSimilarTo"),
+            statement: s("statement"),
         })
     }
 }
 
-/// What the wallet shows about the app: every field comes from the Relay's
-/// `appMetadata`, after the SDK checked that the app's signature is for this
-/// message. Never from the app's own metadata. The wallet shows what's present.
+/// What the wallet shows about the app: the identity comes from
+/// WalletConnect's statement in the Relay's `appMetadata`, after the SDK
+/// checked the statement, the app's signature, and that the signature is for
+/// this message; the scam warnings from it or from the Relay. Never from the
+/// app's own metadata. The wallet shows what's present.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
@@ -254,11 +264,22 @@ pub fn registrable_domain(domain: &str) -> Option<String> {
 }
 
 /// The verification of one received message or proposal. `plaintext` is the
-/// JSON-RPC bytes after decoding or decrypting.
+/// JSON-RPC bytes after decoding or decrypting. With the verification, why
+/// the statement didn't establish the app's identity, when it was signed but
+/// shows as unverified.
+///
+/// Unsigned: no identity, only the Relay's scam warnings. Signed for another
+/// message (`sub`): [`AppSignatureMismatch`]. Signed, with a statement that
+/// checks out and a JWT one of its keys signed: the identity from the
+/// statement. Signed otherwise (no statement, an invalid or expired one, or
+/// the JWT signed by a key it doesn't list): no identity, only the warnings.
+/// Warnings only ever take trust away, so the Relay's and the statement's
+/// are both kept.
 pub fn app_verification(
     app_metadata: Option<&Value>,
     plaintext: &[u8],
-) -> Result<AppVerification, AppSignatureMismatch> {
+    ctx: &statement::Context<'_>,
+) -> Result<(AppVerification, Option<StatementInvalid>), AppSignatureMismatch> {
     let md = app_metadata.and_then(AppMetadata::from_value).unwrap_or_default();
     let screening = AppVerification {
         is_scam: md.is_scam.unwrap_or(false),
@@ -267,23 +288,43 @@ pub fn app_verification(
     };
     let Some(jwt) = md.app_signature.as_deref() else {
         // Unsigned: no identity. An origin, name or icon here is ignored.
-        return Ok(screening);
+        return Ok((screening, None));
     };
     if !is_bound(jwt, plaintext) {
         return Err(AppSignatureMismatch);
     }
-    let domain = md.origin.as_deref().and_then(ascii_domain);
-    let is_verified = md.is_verified == Some(true);
-    Ok(AppVerification {
-        registrable_domain: domain.as_deref().and_then(registrable_domain),
-        domain,
-        name: md.name,
-        icon: md.icon,
-        // A business name stands for Business verified: never without it.
-        organization_name: md.organization_name.filter(|_| is_verified),
-        is_verified,
-        ..screening
-    })
+    let checked = (|| {
+        let iss = decode_claims(jwt)
+            .and_then(|c| c.iss)
+            .ok_or(StatementInvalid::Malformed)?;
+        let st = md.statement.as_deref().ok_or(StatementInvalid::Missing)?;
+        let st = statement::verify_statement(st, &iss, ctx)?;
+        if st.blocked {
+            return Err(StatementInvalid::Blocked);
+        }
+        statement::verify_app_jwt(jwt, &st)?;
+        Ok(st)
+    })();
+    let st = match checked {
+        Ok(st) => st,
+        Err(invalid) => return Ok((screening, Some(invalid))),
+    };
+    let domain = ascii_domain(&st.domain);
+    let is_verified = st.is_verified();
+    Ok((
+        AppVerification {
+            registrable_domain: domain.as_deref().and_then(registrable_domain),
+            domain,
+            name: st.name,
+            icon: st.icon,
+            // A business name stands for Business verified: never without it.
+            organization_name: st.organization_name.filter(|_| is_verified),
+            is_verified,
+            is_scam: st.is_scam || screening.is_scam,
+            is_similar_to: st.is_similar_to.or(screening.is_similar_to),
+        },
+        None,
+    ))
 }
 
 #[cfg(test)]
@@ -341,59 +382,178 @@ mod tests {
         md
     }
 
+    use crate::protocol::statement::{
+        StatementJwk, TrustedStatementKeys,
+        testing::{self, app_jwt, statement, statement_with},
+    };
+
+    const NOW: u64 = 1_800_000_000;
+    const DOMAIN: &str = "app.example.com";
+
+    fn keys() -> TrustedStatementKeys {
+        TrustedStatementKeys::from_config(Some(&testing::trusted()))
+    }
+
+    /// The verification at [`NOW`], with the test statement key trusted.
+    fn check(
+        md: &Value,
+        plaintext: &[u8],
+    ) -> Result<(AppVerification, Option<StatementInvalid>), AppSignatureMismatch>
+    {
+        let keys = keys();
+        let ctx =
+            statement::Context { keys: &keys, now_s: NOW, project_id: None };
+        app_verification(Some(md), plaintext, &ctx)
+    }
+
+    /// A signed request from [`DOMAIN`] by the app key, bound to `RPC`.
+    fn good_sig() -> String {
+        app_jwt(&json!({ "iss": DOMAIN, "sub": hash_b64u(RPC) }))
+    }
+
+    fn business_verified() -> AppVerification {
+        AppVerification {
+            domain: Some(DOMAIN.into()),
+            registrable_domain: Some("example.com".into()),
+            name: Some("App".into()),
+            icon: Some("https://i".into()),
+            organization_name: Some("App Inc.".into()),
+            is_verified: true,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn takes_every_field_from_the_relay_once_bound() {
-        let sig = jwt(json!({ "sub": hash_b64u(RPC) }));
-        let ver =
-            |md: Value| app_verification(Some(&signed(&sig, md)), RPC).unwrap();
+    fn the_identity_comes_from_the_statement_only() {
+        // The Relay's plain fields say something else: ignored.
+        let md = signed(
+            &good_sig(),
+            json!({ "origin": "https://bank.example", "name": "Bank", "isVerified": false, "statement": statement(DOMAIN, NOW) }),
+        );
+        assert_eq!(check(&md, RPC).unwrap(), (business_verified(), None));
+
+        // Domain verified: the domain only.
+        let mut c = testing::claims(DOMAIN, NOW);
+        c["tier"] = json!("domain_verified");
+        c.as_object_mut().unwrap().remove("name");
+        c.as_object_mut().unwrap().remove("icon");
+        // A business name without Business verified isn't shown.
+        let md =
+            signed(&good_sig(), json!({ "statement": statement_with(&c) }));
         assert_eq!(
-            ver(json!({ "origin": "https://App.Example.com" })),
+            check(&md, RPC).unwrap().0,
             AppVerification {
-                domain: Some("app.example.com".into()),
+                domain: Some(DOMAIN.into()),
                 registrable_domain: Some("example.com".into()),
                 ..Default::default()
             }
         );
-        assert_eq!(
-            ver(
-                json!({ "origin": "https://app.example.com", "name": "App", "icon": "https://i", "organizationName": "Example Inc.", "isVerified": true, "isScam": true, "isSimilarTo": "app.exarnple.com" })
-            ),
-            AppVerification {
-                domain: Some("app.example.com".into()),
-                registrable_domain: Some("example.com".into()),
-                name: Some("App".into()),
-                icon: Some("https://i".into()),
-                organization_name: Some("Example Inc.".into()),
-                is_verified: true,
-                is_scam: true,
-                is_similar_to: Some("app.exarnple.com".into()),
+    }
+
+    #[test]
+    fn warnings_from_either_are_kept() {
+        let mut c = testing::claims(DOMAIN, NOW);
+        c["isScam"] = json!(true);
+        let md =
+            signed(&good_sig(), json!({ "statement": statement_with(&c) }));
+        assert!(check(&md, RPC).unwrap().0.is_scam);
+        // The Relay's only reduce trust, so they count too.
+        let md = signed(
+            &good_sig(),
+            json!({ "isScam": true, "isSimilarTo": "app.exarnple.com", "statement": statement(DOMAIN, NOW) }),
+        );
+        let (v, invalid) = check(&md, RPC).unwrap();
+        assert_eq!(invalid, None);
+        assert!(v.is_scam && v.is_verified);
+        assert_eq!(v.is_similar_to.as_deref(), Some("app.exarnple.com"));
+    }
+
+    /// The default wallet view, with the Relay's warnings.
+    fn default_with_warnings() -> AppVerification {
+        AppVerification {
+            is_scam: true,
+            is_similar_to: Some("bank.example".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn without_a_valid_statement_the_app_is_unverified() {
+        let relay = |st: Option<String>| {
+            let mut md = json!({ "origin": "https://app.example.com", "name": "App", "isVerified": true, "isScam": true, "isSimilarTo": "bank.example" });
+            if let Some(st) = st {
+                md["statement"] = st.into();
             }
-        );
-        // A business name without Business verified isn't shown.
+            signed(&good_sig(), md)
+        };
+        let reason = |st| {
+            let (v, invalid) = check(&relay(st), RPC).unwrap();
+            assert_eq!(v, default_with_warnings());
+            invalid.unwrap()
+        };
+        assert_eq!(reason(None), StatementInvalid::Missing);
+        assert_eq!(reason(Some("garbage".into())), StatementInvalid::Malformed);
+        // A tampered field.
+        let jws = statement(DOMAIN, NOW);
+        let mut parts: Vec<String> =
+            jws.split('.').map(str::to_string).collect();
+        let mut c = testing::claims(DOMAIN, NOW);
+        c["name"] = json!("Bank");
+        parts[1] = b64u(c.to_string().as_bytes());
         assert_eq!(
-            ver(
-                json!({ "origin": "https://app.example.com", "name": "App", "organizationName": "Example Inc." })
+            reason(Some(parts.join("."))),
+            StatementInvalid::BadSignature
+        );
+        // Expired.
+        assert_eq!(
+            reason(Some(statement(DOMAIN, NOW - 600 - 60))),
+            StatementInvalid::Expired
+        );
+        // For another domain than the JWT's `iss`.
+        assert_eq!(
+            reason(Some(statement("other.example.com", NOW))),
+            StatementInvalid::DomainMismatch
+        );
+        // Blocked.
+        let mut c = testing::claims(DOMAIN, NOW);
+        c["blocked"] = json!(true);
+        assert_eq!(reason(Some(statement_with(&c))), StatementInvalid::Blocked);
+        // The app's JWT signed by a key the statement doesn't list: `sub` is
+        // still checked, and passes, but there's no identity.
+        let other = testing::sign(
+            &testing::key(0x33),
+            json!({ "alg": "ES256" }),
+            &json!({ "iss": DOMAIN, "sub": hash_b64u(RPC) }),
+        );
+        let md = json!({ "appSignature": other, "statement": statement(DOMAIN, NOW), "isScam": true, "isSimilarTo": "bank.example" });
+        assert_eq!(
+            check(&md, RPC).unwrap(),
+            (default_with_warnings(), Some(StatementInvalid::AppKeyMismatch))
+        );
+        // Signed by a key the wallet doesn't trust.
+        let keys = TrustedStatementKeys::from_config(Some(
+            &std::collections::HashMap::<String, StatementJwk>::new(),
+        ));
+        let ctx =
+            statement::Context { keys: &keys, now_s: NOW, project_id: None };
+        assert_eq!(
+            app_verification(
+                Some(&relay(Some(statement(DOMAIN, NOW)))),
+                RPC,
+                &ctx
             )
-            .organization_name,
-            None
-        );
-        // Signed, but the Relay knew nothing about the app.
-        assert_eq!(
-            app_verification(Some(&signed(&sig, json!({}))), RPC).unwrap(),
-            AppVerification::default()
+            .unwrap()
+            .1,
+            Some(StatementInvalid::UnknownKey)
         );
     }
 
     #[test]
     fn the_domain_is_ascii_with_its_registrable_domain() {
-        let sig = jwt(json!({ "sub": hash_b64u(RPC) }));
         let of = |origin: &str| {
-            let v = app_verification(
-                Some(&signed(&sig, json!({ "origin": origin }))),
-                RPC,
-            )
-            .unwrap();
-            (v.domain, v.registrable_domain)
+            let d = ascii_domain(origin);
+            let r = d.as_deref().and_then(registrable_domain);
+            (d, r)
         };
         let some = |d: &str, r: &str| (Some(d.into()), Some(r.into()));
         // A Cyrillic look-alike of uniswap.org comes out as punycode.
@@ -427,17 +587,23 @@ mod tests {
         assert_eq!(of("https://co.uk"), (Some("co.uk".into()), None));
         // A bare host.
         assert_eq!(of("app.example.com").0.as_deref(), Some("app.example.com"));
+        // From a statement.
+        let md =
+            signed(&good_sig(), json!({ "statement": statement(DOMAIN, NOW) }));
+        let v = check(&md, RPC).unwrap().0;
+        assert_eq!(
+            (v.domain.as_deref(), v.registrable_domain.as_deref()),
+            (Some(DOMAIN), Some("example.com"))
+        );
     }
 
     #[test]
-    fn the_wallet_never_checks_exp() {
+    fn the_wallet_never_checks_the_apps_exp() {
         // Long expired: the wallet only checks what the JWT is bound to.
-        let sig = jwt(json!({ "sub": hash_b64u(RPC), "exp": 1 }));
-        let md = signed(&sig, json!({ "origin": "https://app.example" }));
-        assert_eq!(
-            app_verification(Some(&md), RPC).unwrap().domain.as_deref(),
-            Some("app.example")
-        );
+        let sig =
+            app_jwt(&json!({ "iss": DOMAIN, "sub": hash_b64u(RPC), "exp": 1 }));
+        let md = signed(&sig, json!({ "statement": statement(DOMAIN, NOW) }));
+        assert_eq!(check(&md, RPC).unwrap().0.domain.as_deref(), Some(DOMAIN));
         assert!(is_expired(&sig, 1_000));
         let fresh = jwt(json!({ "sub": "s", "exp": 2_000 }));
         assert!(!is_expired(&fresh, 1_000));
@@ -447,40 +613,40 @@ mod tests {
 
     #[test]
     fn unsigned_requests_keep_only_screening() {
-        let md = json!({ "origin": "https://evil.example", "name": "Bank", "icon": "i", "isVerified": true, "isScam": true, "isSimilarTo": "bank.example" });
+        let md = json!({ "origin": "https://evil.example", "name": "Bank", "icon": "i", "isVerified": true, "isScam": true, "isSimilarTo": "bank.example", "statement": statement(DOMAIN, NOW) });
+        assert_eq!(check(&md, RPC).unwrap(), (default_with_warnings(), None));
+        let keys = keys();
+        let ctx =
+            statement::Context { keys: &keys, now_s: NOW, project_id: None };
         assert_eq!(
-            app_verification(Some(&md), RPC).unwrap(),
-            AppVerification {
-                is_scam: true,
-                is_similar_to: Some("bank.example".into()),
-                ..Default::default()
-            }
-        );
-        assert_eq!(
-            app_verification(None, RPC).unwrap(),
-            AppVerification::default()
+            app_verification(None, RPC, &ctx).unwrap(),
+            (AppVerification::default(), None)
         );
     }
 
     #[test]
     fn a_mismatched_sub_is_an_error() {
-        let md = json!({ "origin": "https://app.example", "name": "App", "isVerified": true });
-        let other = jwt(json!({ "sub": hash_b64u(b"another request") }));
+        let md = json!({ "statement": statement(DOMAIN, NOW) });
+        let other = app_jwt(
+            &json!({ "iss": DOMAIN, "sub": hash_b64u(b"another request") }),
+        );
         assert_eq!(
-            app_verification(Some(&signed(&other, md.clone())), RPC),
+            check(&signed(&other, md.clone()), RPC),
             Err(AppSignatureMismatch)
         );
         // One byte of difference: a re-serialized request doesn't match.
         let respaced =
             String::from_utf8(RPC.to_vec()).unwrap().replacen(":", ": ", 1);
-        let sig = jwt(json!({ "sub": hash_b64u(respaced.as_bytes()) }));
+        let sig = app_jwt(
+            &json!({ "iss": DOMAIN, "sub": hash_b64u(respaced.as_bytes()) }),
+        );
         assert_eq!(
-            app_verification(Some(&signed(&sig, md.clone())), RPC),
+            check(&signed(&sig, md.clone()), RPC),
             Err(AppSignatureMismatch)
         );
         for garbage in ["", "x", "a.b.c", "a.!!!.c"] {
             assert_eq!(
-                app_verification(Some(&signed(garbage, md.clone())), RPC),
+                check(&signed(garbage, md.clone()), RPC),
                 Err(AppSignatureMismatch)
             );
         }
@@ -490,15 +656,18 @@ mod tests {
     fn a_cth_is_ignored() {
         // Older POC clients sent a `cth` over the ciphertext: whatever it
         // covers, only `sub` decides.
-        let md = json!({ "origin": "https://app.example" });
+        let md = json!({ "statement": statement(DOMAIN, NOW) });
         for cth in [hash_b64u(b"opaque ciphertext"), hash_b64u(b"other")] {
-            let sig = jwt(json!({ "sub": hash_b64u(RPC), "cth": cth }));
+            let sig = app_jwt(
+                &json!({ "iss": DOMAIN, "sub": hash_b64u(RPC), "cth": cth }),
+            );
             assert_eq!(
-                app_verification(Some(&signed(&sig, md.clone())), RPC)
+                check(&signed(&sig, md.clone()), RPC)
                     .unwrap()
+                    .0
                     .domain
                     .as_deref(),
-                Some("app.example")
+                Some(DOMAIN)
             );
         }
     }

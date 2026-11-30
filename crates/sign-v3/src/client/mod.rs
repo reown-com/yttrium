@@ -36,6 +36,10 @@ use {
                 open_signed, read_message, read_rpc, sign_bytes, verify_bytes,
                 verify_message,
             },
+            statement::{
+                Context as StatementContext, StatementInvalid,
+                TrustedStatementKeys,
+            },
             types::{
                 BindingPayload, BindingProofPayload, DappIntent, Metadata,
                 Mode, PeerRequirement, RejectionPayload, RelayEvent, Role,
@@ -105,6 +109,8 @@ pub(crate) struct Inner {
     pub first_line_seen: AtomicBool,
     pub liveness_dead: AtomicBool,
     pub stats: Stats,
+    /// Verify v4: the statement keys this wallet trusts.
+    pub statement_keys: TrustedStatementKeys,
 }
 
 #[derive(Default)]
@@ -196,7 +202,10 @@ impl SignClient {
             cfg.project_id.clone(),
             auth,
         );
+        let statement_keys =
+            TrustedStatementKeys::from_config(cfg.statement_keys.as_ref());
         let inner = Arc::new(Inner {
+            statement_keys,
             cfg,
             versions,
             store,
@@ -490,13 +499,16 @@ impl SignClient {
                 return Err(err("invalid_request", "proposal method"));
             }
             // A proposal is never sealed: its payload is the plaintext.
-            let verification =
-                app_verification(fetched.get("appMetadata"), &m.payload_bytes);
+            let verification = app_verification(
+                fetched.get("appMetadata"),
+                &m.payload_bytes,
+                &i.statement_ctx(),
+            );
             Ok((versions, intent, dapp_pub_s, rpc, verification))
         })()?;
         let (dapp_versions, dapp_intent, dapp_pub, rpc, verification) = checked;
         let app_domain = signed_domain(fetched.get("appMetadata"));
-        let Ok(verification) = verification else {
+        let Ok((verification, statement_invalid)) = verification else {
             // The App Signature is for another proposal: drop it, and tell the
             // app with a rejection. v3 rejections carry no reason for this.
             let rejection =
@@ -515,6 +527,15 @@ impl SignClient {
                 "the proposal's App Signature is for another proposal",
             ));
         };
+        if let Some(invalid) = statement_invalid {
+            i.emit_statement_invalid(
+                &id,
+                rpc.value["id"].as_i64(),
+                Some("wc_sessionCreate"),
+                app_domain.clone(),
+                invalid,
+            );
+        }
         let relay_versions: Vec<u32> = fetched["versions"]
             .as_array()
             .map(|a| {
@@ -973,6 +994,37 @@ impl Inner {
         self.cfg
             .first_line_timeout_ms
             .unwrap_or(crate::protocol::constants::FIRST_LINE_TIMEOUT_MS)
+    }
+
+    /// What a received identity statement is checked against: this
+    /// wallet's trusted keys, the time, and no project (the wallet doesn't
+    /// know the app's).
+    pub fn statement_ctx(&self) -> StatementContext<'_> {
+        StatementContext {
+            keys: &self.statement_keys,
+            now_s: self.now_s(),
+            project_id: None,
+        }
+    }
+
+    /// Tells the wallet a signed message's identity statement didn't check
+    /// out: it is shown as unverified.
+    pub fn emit_statement_invalid(
+        &self,
+        topic: &str,
+        id: Option<i64>,
+        method: Option<&str>,
+        domain: Option<String>,
+        invalid: StatementInvalid,
+    ) {
+        log::warn!("Verify v4: {invalid} for {domain:?} on {topic}");
+        self.emit(SignEvent::AppStatementInvalid {
+            topic: topic.to_string(),
+            id,
+            method: method.map(str::to_string),
+            domain,
+            reason: invalid.code().to_string(),
+        });
     }
 
     /// When the device clock is off by more than the tolerance, use the Relay's time.
@@ -1874,7 +1926,8 @@ impl Inner {
         }
         // Persist the replay window before the app sees the message.
         self.save_conn(c, false).await?;
-        let Ok(verification) = app_verification(app_metadata, &plaintext)
+        let Ok((verification, statement_invalid)) =
+            app_verification(app_metadata, &plaintext, &self.statement_ctx())
         else {
             // The App Signature is for another message: drop it, never show
             // it, and answer a request with an error.
@@ -1936,6 +1989,15 @@ impl Inner {
                     return Ok(());
                 }
             }
+        }
+        if let Some(invalid) = statement_invalid {
+            self.emit_statement_invalid(
+                id,
+                rpc["id"].as_i64(),
+                rpc["method"].as_str(),
+                signed_domain(app_metadata),
+                invalid,
+            );
         }
         let rid = rpc["id"].as_i64().unwrap_or(0);
         if !is_request(&rpc) {

@@ -112,6 +112,7 @@ pub async fn node(hosts: &[String], o: Opts) -> Node {
         require_dapp: o.require_dapp,
         storage_prefix: "wc3:".into(),
         first_line_timeout_ms: Some(1500),
+        statement_keys: None,
     };
     let client = SignClient::init(
         cfg,

@@ -40,6 +40,9 @@ chacha20poly1305 = "0.10"
 zeroize = "1.8"
 getrandom = "0.2"
 
+# Verify v4: ES256 checks of the identity statement and the app's JWT
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+
 # Encoding
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

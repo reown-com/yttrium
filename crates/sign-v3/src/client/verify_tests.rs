@@ -8,6 +8,7 @@ use {
         RpcRequest, SignClient, SignConfig, SignEvent,
         protocol::{
             encoding::{b64u, from_b64u},
+            statement,
             types::{DappIntent, Metadata, Mode, PeerRequirement},
             verify::{decode_claims, hash_b64u},
         },
@@ -118,14 +119,37 @@ fn jwt(sub: &str) -> String {
     jwt_by("app.example", sub)
 }
 
+/// Signed by the app key the test statements list.
 fn jwt_by(iss: &str, sub: &str) -> String {
-    let claims = json!({ "iss": iss, "sub": sub, "exp": 4102444800u64 });
-    format!(
-        "{}.{}.{}",
-        b64u(br#"{"alg":"ES256","typ":"JWT"}"#),
-        b64u(claims.to_string().as_bytes()),
-        b64u(b"sig")
+    statement::testing::app_jwt(
+        &json!({ "iss": iss, "sub": sub, "exp": 4102444800u64 }),
     )
+}
+
+fn now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// WalletConnect's statement for `domain`, by the test statement key the
+/// test clients trust: Business verified as "App" by "App Inc.".
+fn statement_for(domain: &str) -> String {
+    statement::testing::statement(domain, now_s())
+}
+
+/// What a valid test statement for `app.example` shows.
+fn shown_by_statement() -> AppVerification {
+    AppVerification {
+        domain: Some("app.example".into()),
+        registrable_domain: Some("app.example".into()),
+        name: Some("App".into()),
+        icon: Some("https://i".into()),
+        organization_name: Some("App Inc.".into()),
+        is_verified: true,
+        ..Default::default()
+    }
 }
 
 #[async_trait::async_trait]
@@ -202,6 +226,7 @@ async fn client(relay: &Arc<FakeRelay>, events: Arc<Events>) -> SignClient {
         require_dapp: None,
         storage_prefix: "t:".into(),
         first_line_timeout_ms: None,
+        statement_keys: Some(crate::protocol::statement::testing::trusted()),
     };
     SignClient::init_with_http(
         cfg,
@@ -270,20 +295,37 @@ async fn the_proposal_is_signed_and_the_wallet_checks_it() {
     let claims = decode_claims(app_signature.as_str().unwrap()).unwrap();
     assert_eq!(claims.sub, hash_b64u(&payload));
 
-    let origin = json!({ "origin": "https://app.example", "name": "App" });
+    // The Relay's plain fields say otherwise: only the statement counts.
+    let origin = json!({ "origin": "https://bank.example", "name": "Bank", "statement": statement_for("app.example") });
     *relay.fetch.lock().unwrap() =
         fetched(&create, app_signature.clone(), origin.clone());
     let wallet = client(&relay, Default::default()).await;
     let p = wallet.pair(uri.clone()).await.unwrap();
-    assert_eq!(
-        p.verification,
-        AppVerification {
-            domain: Some("app.example".into()),
-            registrable_domain: Some("app.example".into()),
-            name: Some("App".into()),
-            ..Default::default()
-        }
+    assert_eq!(p.verification, shown_by_statement());
+
+    // The Relay altered the statement's name: no identity, and an event.
+    let mut parts: Vec<String> =
+        statement_for("app.example").split('.').map(str::to_string).collect();
+    let mut claims: Value =
+        serde_json::from_slice(&from_b64u(&parts[1]).unwrap()).unwrap();
+    claims["name"] = json!("Bank");
+    parts[1] = b64u(claims.to_string().as_bytes());
+    *relay.fetch.lock().unwrap() = fetched(
+        &create,
+        app_signature.clone(),
+        json!({ "origin": "https://app.example", "name": "Bank", "isVerified": true, "statement": parts.join(".") }),
     );
+    let events = Arc::new(Events::default());
+    let wallet = client(&relay, events.clone()).await;
+    let p = wallet.pair(uri.clone()).await.unwrap();
+    assert_eq!(p.verification, AppVerification::default());
+    assert!(events.0.lock().unwrap().iter().any(|e| matches!(
+        e,
+        SignEvent::AppStatementInvalid { reason, domain, method, .. }
+            if reason == "statement_bad_signature"
+                && domain.as_deref() == Some("app.example")
+                && method.as_deref() == Some("wc_sessionCreate")
+    )));
     // The app's own name, url and icons never reach the wallet.
     let shown = serde_json::to_string(&p).unwrap();
     assert!(!shown.contains("self-asserted"), "{shown}");
@@ -444,7 +486,7 @@ async fn requests_carry_sub_and_the_wallet_checks_it(mode: Mode) {
             "message": body["message"],
             "appMetadata": with_signature(
                 app_signature,
-                json!({ "origin": "https://app.example", "name": "App", "icon": "https://app.example/i.png", "isVerified": true }),
+                json!({ "origin": "https://app.example", "name": "Other", "statement": statement_for("app.example") }),
             ),
         })
     };
@@ -465,17 +507,7 @@ async fn requests_carry_sub_and_the_wallet_checks_it(mode: Mode) {
     // Only the first request reaches the wallet.
     let got = wallet_events.requests();
     assert_eq!(got.len(), 1);
-    assert_eq!(
-        got[0].1,
-        AppVerification {
-            domain: Some("app.example".into()),
-            registrable_domain: Some("app.example".into()),
-            name: Some("App".into()),
-            icon: Some("https://app.example/i.png".into()),
-            is_verified: true,
-            ..Default::default()
-        }
-    );
+    assert_eq!(got[0].1, shown_by_statement());
     // The second is dropped, reported, and answered with an error.
     let second_rpc: Value =
         serde_json::from_str(&signer.seen.lock().unwrap()[2].request).unwrap();
