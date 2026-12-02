@@ -4,6 +4,8 @@ name: Build Yttrium Swift Utils
 # Package.swift, so this workflow opens no pull request. It uploads the assets
 # as the swift-utils-release-<version> workflow artifact, which
 # publish-swift.yml attaches to release <version> together with the core.
+# It never changes an existing release: consumers pin the zip's checksum, so a
+# broken Utils build is fixed by releasing a new version.
 
 on:
   workflow_dispatch:
@@ -11,13 +13,6 @@ on:
       version:
         description: 'Version to release (e.g. 0.0.1)'
         required: true
-      upload_to_existing_release:
-        description: >-
-          Replace the Utils assets of an existing release <version>.
-          The rebuilt zip has a new checksum, so consumers pinned to the old
-          checksum must update.
-        type: boolean
-        default: false
   workflow_call:
     inputs:
       version:
@@ -30,7 +25,7 @@ env:
   VERSION: ${{ inputs.version || '0.0.1' }}
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release-swift-utils-package:
@@ -97,19 +92,3 @@ jobs:
             Output/YttriumUtils.swift
           retention-days: 30
           if-no-files-found: error
-
-      # 9. Standalone rebuild only: replace the assets of an existing release
-      - name: Upload to Existing Release
-        if: inputs.upload_to_existing_release == true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if ! gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::Release $VERSION does not exist. For a new version, publish-swift.yml attaches these assets."
-            exit 1
-          fi
-          gh release upload "$VERSION" --repo "$GITHUB_REPOSITORY" --clobber \
-            Output/libyttrium-utils.xcframework.zip \
-            Output/libyttrium-utils.xcframework.zip.sha256 \
-            Output/YttriumUtils.swift
-          echo "Replaced the Utils assets of release \`$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
