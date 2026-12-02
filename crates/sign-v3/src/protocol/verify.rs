@@ -138,10 +138,12 @@ pub struct AppVerification {
     /// Truncate only the labels to its left, if anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
-    /// `domain`'s registrable domain (eTLD+1) per the Public Suffix List,
-    /// private suffixes included, e.g. `uniswap.org` for `app.uniswap.org`,
-    /// or `alice.github.io`. ASCII, like `domain`. Absent when `domain` is or
-    /// has no registrable domain (an IP address, a bare public suffix).
+    /// `domain`'s registrable domain (eTLD+1), e.g. `uniswap.org` for
+    /// `app.uniswap.org`, or `alice.github.io`: the identity statement's
+    /// `registrableDomain`, which WalletConnect computes from the Public
+    /// Suffix List (private suffixes included). ASCII, like `domain`. Absent
+    /// without a valid statement, when the statement has none (an IP address,
+    /// a bare public suffix), or when it isn't `domain` or a parent of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registrable_domain: Option<String>,
     /// Only when WalletConnect reviewed the app.
@@ -253,14 +255,16 @@ pub fn ascii_domain(origin: &str) -> Option<String> {
     idna::domain_to_ascii(host).ok().filter(|h| !h.is_empty())
 }
 
-/// The registrable domain (eTLD+1) of an ASCII hostname, per the Public
-/// Suffix List with its private section (so `alice.github.io`, not
-/// `github.io`). `None` for an IP address or a bare public suffix.
-pub fn registrable_domain(domain: &str) -> Option<String> {
-    if domain.parse::<std::net::IpAddr>().is_ok() {
-        return None;
-    }
-    psl::domain_str(domain).map(str::to_string)
+/// The registrable domain a statement names for the ASCII hostname
+/// `domain`, in its ASCII form: `None` unless it is `domain` or a parent of
+/// it, so a wallet never emphasises something `domain` doesn't end with.
+pub fn registrable_domain(domain: &str, claimed: &str) -> Option<String> {
+    let claimed = ascii_domain(claimed)?;
+    let within = domain == claimed
+        || domain
+            .strip_suffix(&claimed)
+            .is_some_and(|rest| rest.ends_with('.'));
+    within.then_some(claimed)
 }
 
 /// The verification of one received message or proposal. `plaintext` is the
@@ -313,7 +317,10 @@ pub fn app_verification(
     let is_verified = st.is_verified();
     Ok((
         AppVerification {
-            registrable_domain: domain.as_deref().and_then(registrable_domain),
+            registrable_domain: domain
+                .as_deref()
+                .zip(st.registrable_domain.as_deref())
+                .and_then(|(d, r)| registrable_domain(d, r)),
             domain,
             name: st.name,
             icon: st.icon,
@@ -549,52 +556,85 @@ mod tests {
     }
 
     #[test]
-    fn the_domain_is_ascii_with_its_registrable_domain() {
-        let of = |origin: &str| {
-            let d = ascii_domain(origin);
-            let r = d.as_deref().and_then(registrable_domain);
-            (d, r)
-        };
-        let some = |d: &str, r: &str| (Some(d.into()), Some(r.into()));
+    fn the_domain_is_ascii() {
         // A Cyrillic look-alike of uniswap.org comes out as punycode.
         assert_eq!(
-            of("https://app.unisw\u{430}p.org"),
+            ascii_domain("https://app.unisw\u{430}p.org").as_deref(),
+            Some("app.xn--uniswp-7nf.org")
+        );
+        assert_eq!(
+            ascii_domain("https://app.xn--uniswp-7nf.org"),
+            ascii_domain("https://app.unisw\u{430}p.org")
+        );
+        assert_eq!(
+            ascii_domain("https://Swap.App.Uniswap.ORG:8443/x").as_deref(),
+            Some("swap.app.uniswap.org")
+        );
+        assert_eq!(
+            ascii_domain("https://192.168.0.1").as_deref(),
+            Some("192.168.0.1")
+        );
+        assert_eq!(ascii_domain("https://[::1]:443").as_deref(), Some("::1"));
+        // A bare host.
+        assert_eq!(
+            ascii_domain("app.example.com").as_deref(),
+            Some("app.example.com")
+        );
+    }
+
+    #[test]
+    fn the_registrable_domain_comes_from_the_statement() {
+        let with = |domain: &str, registrable: Option<&str>| {
+            let mut c = testing::claims(domain, NOW);
+            match registrable {
+                Some(r) => c["registrableDomain"] = json!(r),
+                None => {
+                    c.as_object_mut().unwrap().remove("registrableDomain");
+                }
+            }
+            let sig = app_jwt(&json!({ "iss": domain, "sub": hash_b64u(RPC) }));
+            let md = signed(&sig, json!({ "statement": statement_with(&c) }));
+            let v = check(&md, RPC).unwrap().0;
+            (v.domain, v.registrable_domain)
+        };
+        let some = |d: &str, r: &str| (Some(d.into()), Some(r.into()));
+        assert_eq!(
+            with(DOMAIN, Some("example.com")),
+            some(DOMAIN, "example.com")
+        );
+        // Taken as signed: the SDK has no Public Suffix List of its own.
+        assert_eq!(
+            with("shop.example.co.uk", Some("example.co.uk")),
+            some("shop.example.co.uk", "example.co.uk")
+        );
+        assert_eq!(
+            with("alice.github.io", Some("alice.github.io")),
+            some("alice.github.io", "alice.github.io")
+        );
+        assert_eq!(
+            with("app.xn--uniswp-7nf.org", Some("xn--uniswp-7nf.org")),
             some("app.xn--uniswp-7nf.org", "xn--uniswp-7nf.org")
         );
+        // In its ASCII form, even if the claim isn't.
         assert_eq!(
-            of("https://app.xn--uniswp-7nf.org"),
-            of("https://app.unisw\u{430}p.org")
+            with("app.xn--uniswp-7nf.org", Some("unisw\u{430}p.org")),
+            some("app.xn--uniswp-7nf.org", "xn--uniswp-7nf.org")
+        );
+        // Absent: none (an IP address, a bare suffix, an older statement).
+        assert_eq!(with(DOMAIN, None), (Some(DOMAIN.into()), None));
+        // Not the domain or a parent of it: dropped.
+        assert_eq!(
+            with(DOMAIN, Some("other.com")),
+            (Some(DOMAIN.into()), None)
         );
         assert_eq!(
-            of("https://Swap.App.Uniswap.ORG:8443/x"),
-            some("swap.app.uniswap.org", "uniswap.org")
+            with(DOMAIN, Some("ample.com")),
+            (Some(DOMAIN.into()), None)
         );
-        // Public suffixes, private ones included.
-        assert_eq!(
-            of("https://shop.example.co.uk").1.as_deref(),
-            Some("example.co.uk")
-        );
-        assert_eq!(
-            of("https://alice.github.io").1.as_deref(),
-            Some("alice.github.io")
-        );
-        // None for an IP address or a bare suffix.
-        assert_eq!(
-            of("https://192.168.0.1"),
-            (Some("192.168.0.1".into()), None)
-        );
-        assert_eq!(of("https://[::1]:443"), (Some("::1".into()), None));
-        assert_eq!(of("https://co.uk"), (Some("co.uk".into()), None));
-        // A bare host.
-        assert_eq!(of("app.example.com").0.as_deref(), Some("app.example.com"));
-        // From a statement.
-        let md =
-            signed(&good_sig(), json!({ "statement": statement(DOMAIN, NOW) }));
-        let v = check(&md, RPC).unwrap().0;
-        assert_eq!(
-            (v.domain.as_deref(), v.registrable_domain.as_deref()),
-            (Some(DOMAIN), Some("example.com"))
-        );
+        // Without a valid statement: none, like the rest of the identity.
+        let sig = app_jwt(&json!({ "iss": DOMAIN, "sub": hash_b64u(RPC) }));
+        let md = signed(&sig, json!({ "origin": "https://app.example.com" }));
+        assert_eq!(check(&md, RPC).unwrap().0.registrable_domain, None);
     }
 
     #[test]

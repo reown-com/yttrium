@@ -142,7 +142,7 @@ Experimental. The app's backend signs each message it sends as a JWT, the `appSi
   { "domain"?: "app.uniswap.org", "registrableDomain"?: "uniswap.org", "name"?: "…", "icon"?: "<url>", "organizationName"?: "…", "isVerified": false, "isScam": false, "isSimilarTo"?: "…" }
   ```
 
-  - `domain` is always the ASCII form: an internationalised name comes as punycode (`app.xn--uniswp-7nf.org`), never Unicode. `registrableDomain` is its eTLD+1 per the Public Suffix List (private suffixes included), absent for an IP address or a bare suffix.
+  - `domain` is always the ASCII form: an internationalised name comes as punycode (`app.xn--uniswp-7nf.org`), never Unicode. `registrableDomain` is its eTLD+1 as the signed identity statement names it (WalletConnect computes it from the Public Suffix List, private suffixes included); absent without a valid statement, for an IP address or a bare suffix, or when it isn't `domain` or a parent of it.
   - **Display rule:** wallets show the ASCII `domain`, never a Unicode rendering; never truncate `registrableDomain`, and emphasise it within `domain`. Truncate only the labels to its left, if anything.
   - `organizationName` is the business WalletConnect reviewed behind the app, present only with `isVerified` (Business verified): show "`name` · by `organizationName` ✓".
 

@@ -7,7 +7,7 @@
 //! `wc-verify-statement+jwt` and `kid`, with claims `domain`, `projectId`,
 //! `keys` (RFC 7638 thumbprints of the keys the app's organization may sign
 //! with), `jwks` (those keys), `tier`, `name`, `organizationName`, `icon`,
-//! `iconHash`, `isScam`, `isSimilarTo`, `blocked`, `requireSignatures`, `iat`
+//! `registrableDomain`, `iconHash`, `isScam`, `isSimilarTo`, `blocked`, `requireSignatures`, `iat`
 //! and `exp` (`iat` + 10 minutes).
 //!
 //! The wallet trusts it when it is signed by a key in its trusted list
@@ -151,6 +151,9 @@ impl StatementInvalid {
 #[derive(Debug, Clone)]
 pub struct Statement {
     pub domain: String,
+    /// `domain`'s registrable domain (eTLD+1), as WalletConnect computed it
+    /// from the Public Suffix List. `None` when the statement has none.
+    pub registrable_domain: Option<String>,
     pub project_id: String,
     pub tier: String,
     pub name: Option<String>,
@@ -292,6 +295,7 @@ pub fn verify_statement(
     }
     Ok(Statement {
         domain,
+        registrable_domain: opt("registrableDomain")?,
         project_id,
         tier: s("tier").ok_or(Malformed)?.to_string(),
         name: opt("name")?,
@@ -381,8 +385,13 @@ pub(crate) mod testing {
     /// Business verified as "App" by "App Inc.".
     pub fn claims(domain: &str, now_s: u64) -> Value {
         let k = jwk(&app_key());
+        // The last two labels: right for the test domains, which have no
+        // multi-label public suffix.
+        let labels: Vec<&str> = domain.split('.').collect();
+        let registrable = labels[labels.len().saturating_sub(2)..].join(".");
         json!({
             "domain": domain,
+            "registrableDomain": registrable,
             "projectId": "c0ffee",
             "keys": [thumbprint(&k.crv, &k.kty, &k.x, &k.y)],
             "jwks": [{ "kty": k.kty, "crv": k.crv, "x": k.x, "y": k.y, "kid": "app-1" }],
