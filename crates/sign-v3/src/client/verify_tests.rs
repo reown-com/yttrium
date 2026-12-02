@@ -824,3 +824,136 @@ async fn an_unsigned_session_is_pinned_by_its_first_signed_request() {
     let again = c.request(7, Some("app.example")).await;
     assert_eq!(c.shown(), vec![first, signed, again]);
 }
+
+impl Connected {
+    /// The app sends `rpc` under `tag` as message #`n`; the wallet gets it
+    /// unsigned. Returns its id.
+    async fn send_under(&self, n: usize, tag: u32, rpc: Value) -> i64 {
+        let app = self.app.clone();
+        let id = rpc["id"].as_i64().unwrap();
+        tokio::spawn(async move {
+            let _ = app.inner.send_request(CONNECTION_ID, tag, rpc, 300).await;
+        });
+        let sent = self.relay.wait_for("POST", &Self::path(), n).await;
+        self.wallet
+            .inner
+            .handle_events(vec![json!({
+                "type": "message.received",
+                "connectionId": CONNECTION_ID,
+                "message": sent["message"],
+            })])
+            .await
+            .unwrap();
+        id
+    }
+
+    fn tag_mismatches(&self) -> Vec<(Option<i64>, Option<String>, u32, u32)> {
+        self.events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                SignEvent::TagMismatch {
+                    topic,
+                    id,
+                    method,
+                    tag,
+                    expected_tag,
+                    reason,
+                } => {
+                    assert_eq!(topic, CONNECTION_ID);
+                    assert_eq!(reason, "tag_mismatch");
+                    Some((*id, method.clone(), *tag, *expected_tag))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_request_under_another_methods_tag_is_dropped() {
+    use crate::protocol::types::tags;
+    let c = Connected::new(false).await;
+    let session_request = |id: i64| {
+        json!({ "id": id, "jsonrpc": "2.0", "method": "wc_sessionRequest", "params": {
+            "chainId": "eip155:1",
+            "request": { "method": "personal_sign", "params": ["0x68", "0xabc"] },
+        } })
+    };
+
+    // Under its own tag: shown.
+    let ok = c.send_under(1, tags::REQUEST, session_request(101)).await;
+    assert_eq!(c.shown(), vec![ok]);
+    assert!(c.tag_mismatches().is_empty());
+
+    // A wc_sessionRequest sent as an event: dropped, reported, answered.
+    let event = c.send_under(2, tags::EVENT, session_request(102)).await;
+    assert_eq!(c.shown(), vec![ok]);
+    let reply = c.reply(3).await;
+    assert_eq!(reply["id"].as_i64(), Some(event));
+    assert_eq!(
+        reply["error"],
+        json!({ "code": -32600, "message": "tag_mismatch" })
+    );
+    assert_eq!(
+        c.tag_mismatches(),
+        vec![(
+            Some(event),
+            Some("wc_sessionRequest".into()),
+            tags::EVENT,
+            tags::REQUEST
+        )]
+    );
+
+    // A ping sent as a request: dropped too.
+    let ping = json!({ "id": 103, "jsonrpc": "2.0", "method": "wc_sessionPing", "params": {} });
+    c.send_under(4, tags::REQUEST, ping).await;
+    let reply = c.reply(5).await;
+    assert_eq!(reply["error"]["message"], "tag_mismatch");
+    assert_eq!(c.tag_mismatches().len(), 2);
+    assert!(
+        !c.events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SignEvent::SessionPing { id: 103, .. }))
+    );
+
+    // Responses aren't checked: one under any tag reaches the app's call.
+    let app = c.app.clone();
+    let call = tokio::spawn(async move {
+        app.inner
+            .send_request(
+                CONNECTION_ID,
+                tags::REQUEST,
+                session_request(104),
+                300,
+            )
+            .await
+    });
+    c.relay.wait_for("POST", &Connected::path(), 6).await;
+    let response = json!({ "id": 104, "jsonrpc": "2.0", "result": "0xsig" });
+    c.wallet
+        .inner
+        .send(CONNECTION_ID, tags::EVENT, response, 300)
+        .await
+        .unwrap();
+    let sent = c.relay.wait_for("POST", &Connected::path(), 7).await;
+    c.app
+        .inner
+        .handle_events(vec![json!({
+            "type": "message.received",
+            "connectionId": CONNECTION_ID,
+            "message": sent["message"],
+        })])
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.unwrap(), json!("0xsig"));
+}

@@ -47,6 +47,34 @@ pub enum HandleError {
     AlreadyHandled,
 }
 
+/// A request that came under another envelope tag than its method's request
+/// tag.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("tag_mismatch: {method} came under tag {tag}, not {expected}")]
+pub struct TagMismatch {
+    pub method: String,
+    /// The tag it came under; 0 when the Relay sent none.
+    pub tag: u32,
+    pub expected: u32,
+}
+
+/// Checks that a relay-delivered request came under its method's request tag
+/// (`wc_sessionRequest` under 1108, and so on). The Relay can't read the
+/// encrypted method, so it decides from the tag whether a Sign v2 message must
+/// carry an App Signature: a request under another tag (e.g. an unsigned
+/// `wc_sessionRequest` under 1109) could dodge that, so it's dropped. A
+/// missing tag (0) counts as a mismatch. Methods outside the tag table are
+/// left to the method dispatch. Only requests are checked: responses are
+/// matched to our own requests by id.
+pub fn check_request_tag(method: &str, tag: u32) -> Result<(), TagMismatch> {
+    match methods::request_tag(method) {
+        Some(expected) if expected != tag => {
+            Err(TagMismatch { method: method.to_string(), tag, expected })
+        }
+        _ => Ok(()),
+    }
+}
+
 pub async fn handle(
     storage: Arc<dyn Storage>,
     http_client: reqwest::Client,
@@ -105,6 +133,14 @@ pub async fn handle(
         GenericJsonRpcMessage::Request(request) => {
             let request_id = request.id;
             let method = request.method;
+
+            check_request_tag(&method, sub_msg.data.tag).map_err(|e| {
+                tracing::warn!(
+                    "dropped {method} {request_id:?} on {:?}: {e}",
+                    sub_msg.data.topic
+                );
+                HandleError::Dropped(e.to_string())
+            })?;
 
             let exists =
                 storage.does_json_rpc_exist(request_id).map_err(|e| {

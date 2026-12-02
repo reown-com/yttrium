@@ -1926,6 +1926,32 @@ impl Inner {
         }
         // Persist the replay window before the app sees the message.
         self.save_conn(c, false).await?;
+        // A request must come under its method's tag. The Relay can't read a
+        // sealed method, so it decides from the tag whether a message must
+        // carry an App Signature: a request under another tag (e.g. a
+        // `wc_sessionRequest` as an event or ping) could dodge that. Methods
+        // outside the tag table are answered `method not found` below;
+        // responses are matched to our own requests by id.
+        if is_request(&rpc)
+            && let Some(expected) = rpc["method"].as_str().and_then(method_tag)
+            && expected != tag
+        {
+            drop(st);
+            self.stats.invalid_dropped.fetch_add(1, Ordering::Relaxed);
+            let rid = rpc["id"].as_i64();
+            self.emit(SignEvent::TagMismatch {
+                topic: id.into(),
+                id: rid,
+                method: rpc["method"].as_str().map(str::to_string),
+                tag,
+                expected_tag: expected,
+                reason: "tag_mismatch".into(),
+            });
+            if let Some(rid) = rid {
+                self.answer_with_error(id, tag, rid, "tag_mismatch");
+            }
+            return Ok(());
+        }
         let Ok((verification, statement_invalid)) =
             app_verification(app_metadata, &plaintext, &self.statement_ctx())
         else {

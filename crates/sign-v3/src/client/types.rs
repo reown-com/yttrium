@@ -344,6 +344,19 @@ pub enum SignEvent {
         domain: Option<String>,
         reason: String,
     },
+    /// A request whose message tag isn't its method's tag (`expected_tag`),
+    /// e.g. a `wc_sessionRequest` sent as an event. The Relay decides from
+    /// the tag whether a message must be signed, so it could dodge that. It
+    /// was dropped and answered with a `tag_mismatch` error. `reason` is
+    /// always `tag_mismatch`.
+    TagMismatch {
+        topic: String,
+        id: Option<i64>,
+        method: Option<String>,
+        tag: u32,
+        expected_tag: u32,
+        reason: String,
+    },
     CursorExpired,
     ClockSkew {
         skew_s: i64,
