@@ -1,4 +1,9 @@
-name: Build and Release Yttrium Swift Utils
+name: Build Yttrium Swift Utils
+
+# Builds the YttriumUtils release assets. YttriumUtils is not in the published
+# Package.swift, so this workflow opens no pull request. It uploads the assets
+# as the swift-utils-release-<version> workflow artifact, which
+# publish-swift.yml attaches to release <version> together with the core.
 
 on:
   workflow_dispatch:
@@ -6,6 +11,13 @@ on:
       version:
         description: 'Version to release (e.g. 0.0.1)'
         required: true
+      upload_to_existing_release:
+        description: >-
+          Replace the Utils assets of an existing release <version>.
+          The rebuilt zip has a new checksum, so consumers pinned to the old
+          checksum must update.
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       version:
@@ -16,12 +28,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
   VERSION: ${{ inputs.version || '0.0.1' }}
-  TARGET_BRANCH: ${{ github.ref_name }}
-  PR_LABEL: swift-utils-release
 
 permissions:
   contents: write
-  pull-requests: write
 
 jobs:
   release-swift-utils-package:
@@ -63,78 +72,44 @@ jobs:
       - name: Select Xcode 16.4
         run: sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
 
-      # 6. Build and Package Utils XCFramework
+      # 6. Build Utils XCFramework, zip it and copy the Swift bindings
       - name: Build and Package Utils XCFramework
         run: |
           make build-utils-xcframework
           make generate-package-swift-utils
 
-      # 7. Calculate Utils XCFramework Checksum (SPM)
+      # 7. Write the Utils XCFramework checksum (SPM)
       - name: Calculate Utils XCFramework Checksum
-        id: checksum
         run: |
           CHECKSUM=$(swift package compute-checksum Output/libyttrium-utils.xcframework.zip)
-          echo "checksum=$CHECKSUM" >> $GITHUB_OUTPUT
+          echo "$CHECKSUM" > Output/libyttrium-utils.xcframework.zip.sha256
           echo "Utils XCFramework checksum: $CHECKSUM"
+          echo "Utils XCFramework checksum: \`$CHECKSUM\`" >> "$GITHUB_STEP_SUMMARY"
 
-      # 8. Update Package.swift for Utils Only
-      - name: Update Package.swift for Utils Only
-        run: |
-          chmod +x scripts/update-package-swift-utils.sh
-          ./scripts/update-package-swift-utils.sh "$VERSION" "${{ steps.checksum.outputs.checksum }}"
-
-      # 9. Update Utils Podspec version
-      - name: Update Utils Podspec version
-        run: |
-          sed -i '' "s/spec.version      = \".*\"/spec.version      = \"$VERSION\"/" YttriumUtilsWrapper.podspec
-          
-          # Update the binary pod URL to the new pod zip
-          DOWNLOAD_URL="https://github.com/reown-com/yttrium/releases/download/$VERSION/libyttrium-utils-pod.zip"
-          sed -i '' "s|https://github.com/reown-com/yttrium/releases/download/[^/]*/libyttrium-utils-pod.zip|${DOWNLOAD_URL}|g" YttriumUtilsWrapper.podspec
-
-      # 10. Create a Pull Request with Utils updates
-      - name: Create Pull Request for Utils Release
-        id: create_pr
-        uses: peter-evans/create-pull-request@v8
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          commit-message: "chore: update Package.swift, utils sources, and podspec for version ${{ env.VERSION }}"
-          title: "chore: release Swift Utils ${{ env.VERSION }}"
-          body: |
-            ## Summary
-            - Release YttriumUtils version `${{ env.VERSION }}`
-            - Generated XCFramework artifacts and updated Swift Package & Podspec metadata
-
-            ## Automation
-            - This pull request was created by the `release-swift-utils` workflow
-          branch: release/swift-utils/${{ env.VERSION }}
-          base: ${{ env.TARGET_BRANCH }}
-          labels: |
-            ${{ env.PR_LABEL }}
-            ${{ env.PR_LABEL }}=${{ env.VERSION }}
-          add-paths: |
-            Package.swift
-            platforms/swift/Sources/YttriumUtils
-            YttriumUtilsWrapper.podspec
-          delete-branch: true
-
-      - name: Summarize Pull Request
-        if: steps.create_pr.outputs.pull-request-url != ''
-        run: |
-          echo "Created release pull request: ${{ steps.create_pr.outputs.pull-request-url }}" >> $GITHUB_STEP_SUMMARY
-
-      - name: No Changes Summary
-        if: steps.create_pr.outputs.pull-request-url == ''
-        run: |
-          echo "No updates detected for Swift Utils release." >> $GITHUB_STEP_SUMMARY
-
-      # 11. Upload artifacts for the publish workflow
+      # 8. Upload artifacts for the publish workflow
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v7
         with:
           name: swift-utils-release-${{ env.VERSION }}
           path: |
             Output/libyttrium-utils.xcframework.zip
-            Output/libyttrium-utils-pod.zip
+            Output/libyttrium-utils.xcframework.zip.sha256
+            Output/YttriumUtils.swift
           retention-days: 30
           if-no-files-found: error
+
+      # 9. Standalone rebuild only: replace the assets of an existing release
+      - name: Upload to Existing Release
+        if: inputs.upload_to_existing_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $VERSION does not exist. For a new version, publish-swift.yml attaches these assets."
+            exit 1
+          fi
+          gh release upload "$VERSION" --repo "$GITHUB_REPOSITORY" --clobber \
+            Output/libyttrium-utils.xcframework.zip \
+            Output/libyttrium-utils.xcframework.zip.sha256 \
+            Output/YttriumUtils.swift
+          echo "Replaced the Utils assets of release \`$VERSION\`" >> "$GITHUB_STEP_SUMMARY"

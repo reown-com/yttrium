@@ -2,6 +2,12 @@
 import PackageDescription
 import Foundation
 
+// YttriumUtils is not part of the published package: SPM downloads every
+// binary target of a package, even for consumers that only use Yttrium.
+// Its binary, checksum and Swift bindings (YttriumUtils.swift) are attached
+// to each GitHub release instead. For local development,
+// scripts/set-up-local-swift-package.sh writes a manifest that includes it.
+
 let useLocalRustXcframework = ProcessInfo.processInfo.environment["USE_LOCAL_RUST_XCFRAMEWORK"] == "1"
 
 let yttriumXcframeworkTarget: Target = useLocalRustXcframework ?
@@ -15,17 +21,6 @@ let yttriumXcframeworkTarget: Target = useLocalRustXcframework ?
         checksum: "6a3da4b1ab86bd94b24abb3d5a9624b55c441f3e7c31acbcc9420c85e505e20c"
     )
 
-let yttriumUtilsXcframeworkTarget: Target = useLocalRustXcframework ?
-    .binaryTarget(
-        name: "YttriumUtilsXCFramework",
-        path: "target/ios-utils/libyttrium-utils.xcframework"
-    ) :
-    .binaryTarget(
-        name: "YttriumUtilsXCFramework",
-        url: "https://github.com/reown-com/yttrium/releases/download/0.10.59/libyttrium-utils.xcframework.zip",
-        checksum: "66ab53ea933681ee51e0234f2802da65f6b5d8094df644509f5858c73654e0e8"
-    )
-
 let package = Package(
     name: "Yttrium",
     platforms: [
@@ -36,14 +31,9 @@ let package = Package(
             name: "Yttrium",
             targets: ["Yttrium"]
         ),
-        .library(
-            name: "YttriumUtils",
-            targets: ["YttriumUtils"]
-        ),
     ],
     targets: [
         yttriumXcframeworkTarget,
-        yttriumUtilsXcframeworkTarget,
         .target(
             name: "Yttrium",
             dependencies: ["YttriumXCFramework"],
@@ -53,14 +43,5 @@ let package = Package(
                 .headerSearchPath(".")
             ]
         ),
-        .target(
-            name: "YttriumUtils",
-            dependencies: ["YttriumUtilsXCFramework"],
-            path: "platforms/swift/Sources/YttriumUtils",
-            publicHeadersPath: ".",
-            cSettings: [
-                .headerSearchPath(".")
-            ]
-        )
     ]
 )
