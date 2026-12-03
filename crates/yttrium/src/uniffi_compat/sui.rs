@@ -423,6 +423,7 @@ mod tests {
         };
 
         #[tokio::test]
+        #[ignore = "Blockchain API Sui upstream no longer serves JSON-RPC; re-enable once it is migrated"]
         async fn test_sui_get_balance_random_address() {
             let zero_address = SuiAddress::random_for_testing_only();
             let client = SuiClient::new(
@@ -437,6 +438,7 @@ mod tests {
         }
 
         #[tokio::test]
+        #[ignore = "Blockchain API Sui upstream no longer serves JSON-RPC; re-enable once it is migrated"]
         async fn test_sui_get_balance_devnet() {
             let keypair = sui_generate_keypair();
             let address = sui_get_address(&keypair.public());
@@ -452,6 +454,7 @@ mod tests {
         }
 
         #[tokio::test]
+        #[ignore = "Blockchain API Sui upstream no longer serves JSON-RPC; re-enable once it is migrated"]
         async fn test_sui_get_balance_testnet() {
             let keypair = sui_generate_keypair();
             let address = sui_get_address(&keypair.public());
@@ -467,6 +470,7 @@ mod tests {
         }
 
         #[tokio::test]
+        #[ignore = "Blockchain API Sui upstream no longer serves JSON-RPC; re-enable once it is migrated"]
         async fn test_sui_get_balance_mainnet() {
             let keypair = sui_generate_keypair();
             let address = sui_get_address(&keypair.public());
