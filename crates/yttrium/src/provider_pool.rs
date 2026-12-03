@@ -35,10 +35,6 @@ pub struct ProviderPool {
     pub rpc_overrides: HashMap<String, Url>,
     pub session_id: Uuid,
     pub pulse_metadata: PulseMetadata,
-    #[cfg(feature = "sui")]
-    pub sui_clients: std::sync::Arc<
-        tokio::sync::RwLock<HashMap<String, sui_sdk::SuiClient>>,
-    >,
     #[cfg(feature = "ton")]
     pub ton_clients: std::sync::Arc<
         tokio::sync::RwLock<HashMap<String, crate::ton_provider::TonProvider>>,
@@ -65,10 +61,6 @@ impl ProviderPool {
             session_id,
             #[cfg(feature = "chain_abstraction_client")]
             pulse_metadata,
-            #[cfg(feature = "sui")]
-            sui_clients: std::sync::Arc::new(tokio::sync::RwLock::new(
-                HashMap::new(),
-            )),
             #[cfg(feature = "ton")]
             ton_clients: std::sync::Arc::new(tokio::sync::RwLock::new(
                 HashMap::new(),
@@ -227,36 +219,6 @@ impl ProviderPool {
         ClientBuilder::default()
             // .layer(RpcRequestModifyingLayer { tracing })
             .transport(transport, false)
-    }
-
-    #[cfg(feature = "sui")]
-    pub async fn get_sui_client(
-        &self,
-        sui_chain_id: String,
-    ) -> sui_sdk::SuiClient {
-        assert!(sui_chain_id.starts_with("sui:"), "Invalid Sui chain ID");
-        let sui_client =
-            self.sui_clients.read().await.get(&sui_chain_id).cloned();
-        if let Some(sui_client) = sui_client {
-            sui_client
-        } else {
-            let mut url =
-                self.blockchain_api_base_url.join(PROXY_ENDPOINT_PATH).unwrap();
-            url.query_pairs_mut()
-                .append_pair("projectId", self.project_id.as_ref())
-                .append_pair("sessionId", self.session_id.to_string().as_str())
-                .append_pair("st", "ypp")
-                .append_pair("sv", self.pulse_metadata.sdk_version.as_str());
-
-            url.query_pairs_mut().append_pair("chainId", sui_chain_id.as_str());
-            let sui_client =
-                sui_sdk::SuiClientBuilder::default().build(url).await.unwrap();
-            self.sui_clients
-                .write()
-                .await
-                .insert(sui_chain_id, sui_client.clone());
-            sui_client
-        }
     }
 
     #[cfg(feature = "stacks")]
