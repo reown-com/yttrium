@@ -17,7 +17,7 @@ use {
         PersonalMessage, Secp256k1PublicKey, Secp256r1PublicKey,
         Secp256r1Signature, SignatureScheme, SigningDigest, SimpleSignature,
         StructTag, Transaction, TransactionExpiration, TransactionKind,
-        UserSignature, hash::Hasher,
+        TypeTag, UserSignature, hash::Hasher,
     },
     uniffi::deps::anyhow,
     url::Url,
@@ -26,6 +26,9 @@ use {
 pub const SUI_MAINNET_GRPC_URL: &str = "https://fullnode.mainnet.sui.io:443";
 pub const SUI_TESTNET_GRPC_URL: &str = "https://fullnode.testnet.sui.io:443";
 pub const SUI_DEVNET_GRPC_URL: &str = "https://fullnode.devnet.sui.io:443";
+
+// Matches the request timeout of the previous JSON-RPC client.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 // Wraps network error messages; kept as a named type so the generated
 // bindings stay unchanged.
@@ -195,8 +198,24 @@ impl std::fmt::Display for SuiAddress {
     }
 }
 
+impl std::str::FromStr for SuiAddress {
+    type Err = anyhow::Error;
+
+    // Like the previous sui-types parser, require all 64 hex digits so a
+    // truncated address isn't silently zero-padded into another address.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let hex = s.strip_prefix("0x").unwrap_or(s);
+        if hex.len() != Address::LENGTH * 2
+            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            anyhow::bail!("Sui address must have 64 hex digits: {s}");
+        }
+        Ok(Self(Address::from_hex(hex)?))
+    }
+}
+
 uniffi::custom_type!(SuiAddress, String, {
-    try_lift: |val| Ok(SuiAddress(val.parse()?)),
+    try_lift: |val| val.parse(),
     lower: |obj| obj.to_string(),
 });
 
@@ -288,7 +307,7 @@ pub enum SuiSignTransactionError {
     GetCoinsForGas(SuiSdkError),
 
     #[error(
-        "No coins available for gas payment. The address {0} has no SUI coins available. Please fund the account first."
+        "No coins available for gas payment. The SUI coins owned by {0} (at most 256 can pay for gas) don't cover the gas budget. To pay gas from an address balance, the transaction must be built with a ValidDuring expiration."
     )]
     NoCoinsAvailableForGas(SuiAddress),
 }
@@ -299,17 +318,28 @@ struct SignedTransaction {
     digest: Digest,
 }
 
+// The chain rejects gas payments with more coin objects than this.
+const MAX_GAS_OBJECTS: usize = 256;
+
 // Gas paid from an address balance needs no coins but must use a
 // ValidDuring-style expiration for replay protection.
+fn has_valid_during_expiration(tx: &Transaction) -> bool {
+    matches!(
+        tx.expiration,
+        TransactionExpiration::ValidDuring { .. }
+            | TransactionExpiration::Validity { .. }
+    )
+}
+
 fn gas_is_complete(tx: &Transaction) -> bool {
-    tx.gas_payment.price > 0
-        && tx.gas_payment.budget > 0
-        && (!tx.gas_payment.objects.is_empty()
-            || matches!(
-                tx.expiration,
-                TransactionExpiration::ValidDuring { .. }
-                    | TransactionExpiration::Validity { .. }
-            ))
+    let gas = &tx.gas_payment;
+    // Gasless transactions use a zero price and budget and no gas coins.
+    if gas.price == 0 && gas.budget == 0 && gas.objects.is_empty() {
+        return has_valid_during_expiration(tx);
+    }
+    gas.price > 0
+        && gas.budget > 0
+        && (!gas.objects.is_empty() || has_valid_during_expiration(tx))
 }
 
 fn sign_transaction_bytes(
@@ -383,32 +413,27 @@ async fn fill_gas(
             })?;
     }
 
-    if tx.gas_payment.objects.is_empty()
-        && !matches!(
-            tx.expiration,
-            TransactionExpiration::ValidDuring { .. }
-                | TransactionExpiration::Validity { .. }
-        )
-    {
+    if tx.gas_payment.objects.is_empty() && !has_valid_during_expiration(tx) {
         let owner = tx.gas_payment.owner;
         let coins = client
-            .select_coins(
+            .select_up_to_n_largest_coins(
                 &owner,
                 &StructTag::sui().into(),
-                tx.gas_payment.budget,
+                MAX_GAS_OBJECTS,
                 &input_object_ids(&tx.kind),
             )
             .await
             .map_err(|e| {
-                if e.code() == tonic::Code::FailedPrecondition {
-                    SuiSignTransactionError::NoCoinsAvailableForGas(SuiAddress(
-                        owner,
-                    ))
-                } else {
-                    SuiSignTransactionError::GetCoinsForGas(sdk_error(e))
-                }
+                SuiSignTransactionError::GetCoinsForGas(sdk_error(e))
             })?;
-        tx.gas_payment.objects = coins
+        let count = coins_covering(
+            coins.iter().map(|coin| coin.balance()),
+            tx.gas_payment.budget,
+        )
+        .ok_or(SuiSignTransactionError::NoCoinsAvailableForGas(SuiAddress(
+            owner,
+        )))?;
+        tx.gas_payment.objects = coins[..count]
             .iter()
             .map(|coin| ObjectReference::try_from(&coin.object_reference()))
             .collect::<Result<_, _>>()
@@ -417,6 +442,21 @@ async fn fill_gas(
             })?;
     }
     Ok(())
+}
+
+// How many of the leading coins are needed to cover `budget`.
+fn coins_covering(
+    balances: impl IntoIterator<Item = u64>,
+    budget: u64,
+) -> Option<usize> {
+    let mut total = 0u64;
+    balances
+        .into_iter()
+        .position(|balance| {
+            total = total.saturating_add(balance);
+            total >= budget
+        })
+        .map(|index| index + 1)
 }
 
 // Coins already used as transaction inputs can't also pay for gas.
@@ -465,7 +505,9 @@ impl SuiClient {
         let url = self.rpc_urls.get(chain_id).ok_or_else(|| {
             SuiSdkError(format!("No Sui gRPC URL configured for {chain_id}"))
         })?;
-        let client = sui_rpc::Client::new(url.as_str()).map_err(sdk_error)?;
+        let client = sui_rpc::Client::new(url.as_str())
+            .map_err(sdk_error)?
+            .with_response_headers_timeout(REQUEST_TIMEOUT);
         clients.insert(chain_id.to_owned(), client.clone());
         Ok(client)
     }
@@ -545,8 +587,13 @@ impl SuiClient {
             .list_balances(
                 ListBalancesRequest::default().with_owner(address.to_string()),
             )
+            // JSON-RPC listed only coin types the owner held; the gRPC index
+            // can keep spent coin types with a zero balance.
+            .try_filter(|balance: &BalanceProto| {
+                std::future::ready(balance.balance() > 0)
+            })
             .map_ok(|balance: BalanceProto| Balance {
-                coin_type: balance.coin_type().to_owned(),
+                coin_type: short_coin_type(balance.coin_type()),
                 total_balance: balance.balance(),
             })
             .try_collect()
@@ -594,6 +641,41 @@ impl SuiClient {
             .await
             .map_err(|e| SuiError::ExecuteTransactionBlock(sdk_error(e)))?;
         Ok(TransactionDigest(signed.digest))
+    }
+}
+
+// gRPC returns full-length addresses in coin types; JSON-RPC returned them
+// with leading zeros trimmed (`0x2::sui::SUI`).
+fn short_coin_type(coin_type: &str) -> String {
+    match coin_type.parse::<TypeTag>() {
+        Ok(tag) => short_type_tag(&tag),
+        Err(_) => coin_type.to_owned(),
+    }
+}
+
+fn short_type_tag(tag: &TypeTag) -> String {
+    match tag {
+        TypeTag::Vector(inner) => format!("vector<{}>", short_type_tag(inner)),
+        TypeTag::Struct(tag) => {
+            let address = tag.address().to_string();
+            let address = address[2..].trim_start_matches('0');
+            let mut out = format!(
+                "0x{}::{}::{}",
+                if address.is_empty() { "0" } else { address },
+                tag.module(),
+                tag.name()
+            );
+            if !tag.type_params().is_empty() {
+                let params = tag
+                    .type_params()
+                    .iter()
+                    .map(short_type_tag)
+                    .collect::<Vec<_>>();
+                out.push_str(&format!("<{}>", params.join(", ")));
+            }
+            out
+        }
+        primitive => primitive.to_string(),
     }
 }
 
@@ -964,6 +1046,105 @@ mod tests {
                 SuiSignTransactionError::GetCoinsForGas(_)
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn test_sign_gasless_transaction_as_given() {
+        let keypair = sui_derive_keypair_from_mnemonic(MNEMONIC).unwrap();
+        let mut tx =
+            bcs::from_bytes::<Transaction>(&decode_base64(VALID_DURING_TX))
+                .unwrap();
+        tx.gas_payment.price = 0;
+        tx.gas_payment.budget = 0;
+        let tx_bytes = bcs::to_bytes(&tx).unwrap();
+        let result = test_client()
+            .sign_transaction("sui:offline".to_owned(), &keypair, &tx_bytes)
+            .await
+            .unwrap();
+        assert_eq!(result.tx_bytes, BASE64.encode(&tx_bytes));
+        SimpleVerifier
+            .verify_transaction(
+                &tx,
+                &UserSignature::from_base64(&result.signature).unwrap(),
+            )
+            .unwrap();
+
+        // Without a ValidDuring expiration it isn't a gasless transaction.
+        tx.expiration = TransactionExpiration::None;
+        let result = test_client()
+            .sign_transaction(
+                "sui:offline".to_owned(),
+                &keypair,
+                &bcs::to_bytes(&tx).unwrap(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(SuiError::SignTransaction(
+                SuiSignTransactionError::GetReferenceGasPrice(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn test_coins_covering() {
+        assert_eq!(coins_covering([5, 3, 2], 0), Some(1));
+        assert_eq!(coins_covering([5, 3, 2], 5), Some(1));
+        assert_eq!(coins_covering([5, 3, 2], 8), Some(2));
+        assert_eq!(coins_covering([5, 3, 2], 10), Some(3));
+        assert_eq!(coins_covering([5, 3, 2], 11), None);
+        assert_eq!(coins_covering([], 1), None);
+        assert_eq!(coins_covering([u64::MAX, 1], u64::MAX), Some(1));
+    }
+
+    #[test]
+    fn test_sui_address_parsing() {
+        let full = "0xa8669cc84f367f730ea5dbdb90955ba6d461372094e3cff80b7f267c8eb81a59";
+        let address: SuiAddress = full.parse().unwrap();
+        assert_eq!(address.to_string(), full);
+        assert_eq!(full[2..].parse::<SuiAddress>().unwrap(), address);
+        assert_eq!(
+            full.to_uppercase()
+                .replace("0X", "0x")
+                .parse::<SuiAddress>()
+                .unwrap(),
+            address
+        );
+        for invalid in [
+            "",
+            "0x",
+            "0x2",
+            "2",
+            &full[..full.len() - 1],
+            format!("{full}0").as_str(),
+            format!("0x0x{}", &full[4..]).as_str(),
+            full.replace('a', "g").as_str(),
+        ] {
+            assert!(invalid.parse::<SuiAddress>().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn test_short_coin_type() {
+        assert_eq!(
+            short_coin_type(
+                "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI"
+            ),
+            "0x2::sui::SUI"
+        );
+        assert_eq!(
+            short_coin_type(
+                "0x0dba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e::lp::LP<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI, vector<u8>>"
+            ),
+            "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e::lp::LP<0x2::sui::SUI, vector<u8>>"
+        );
+        assert_eq!(
+            short_coin_type(
+                "0x0000000000000000000000000000000000000000000000000000000000000000::a::B"
+            ),
+            "0x0::a::B"
+        );
+        assert_eq!(short_coin_type("not a type"), "not a type");
     }
 
     #[tokio::test]

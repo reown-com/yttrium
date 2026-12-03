@@ -7,9 +7,9 @@ PACKAGE_NAME="yttrium"
 # Use chain_abstraction_client which will include Sui code without explicit sui feature
 FEATURES="ios,eip155,chain_abstraction_client,solana,stacks,sui,ton,tron,clear_signing,evm_signing"
 PROFILE="xcframework-release"
-# Pinned nightly: allocative 0.3.4 (via sui-sdk -> starlark) fails to compile
-# on newer nightlies where `!` and `Infallible` impls conflict (E0119).
-# Remove the pin once starlark/allocative ship a fix.
+# Pinned nightly: originally for allocative 0.3.4 (via sui-sdk -> starlark),
+# which no longer is a dependency. The pin may be removable once a newer
+# nightly is verified with the -Z build-std iOS build.
 NIGHTLY_TOOLCHAIN="nightly-2026-02-03"
 fat_simulator_lib_dir="target/ios-simulator-fat/$PROFILE-utils"
 swift_package_dir="platforms/swift/Sources/YttriumUtils"

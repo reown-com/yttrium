@@ -6,9 +6,9 @@ set -u
 PACKAGE_NAME="yttrium"
 FEATURES="ios,pay"
 PROFILE="xcframework-release"
-# Pinned nightly: allocative 0.3.4 (via sui-sdk -> starlark) fails to compile
-# on newer nightlies where `!` and `Infallible` impls conflict (E0119).
-# Remove the pin once starlark/allocative ship a fix.
+# Pinned nightly: originally for allocative 0.3.4 (via sui-sdk -> starlark),
+# which no longer is a dependency. The pin may be removable once a newer
+# nightly is verified with the -Z build-std iOS build.
 NIGHTLY_TOOLCHAIN="nightly-2026-02-03"
 fat_simulator_lib_dir="target/ios-simulator-fat/$PROFILE"
 swift_package_dir="platforms/swift/Sources/Yttrium"

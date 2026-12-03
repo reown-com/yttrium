@@ -13596,7 +13596,6 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "ton_lib",
- "tonic",
  "tower 0.5.3",
  "tracing",
  "tracing-subscriber",
