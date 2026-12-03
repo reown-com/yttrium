@@ -2,8 +2,7 @@
 
 set -e
 
-# Script to update only YttriumCore configuration in Package.swift
-# This ensures we don't overwrite YttriumUtils configuration
+# Script to update the YttriumCore binary target in Package.swift
 
 VERSION=$1
 CHECKSUM=$2
@@ -30,4 +29,3 @@ CORE_CHECKSUM_LINE=$((CORE_URL_LINE + 1))
 sed -i '' "${CORE_CHECKSUM_LINE}s/checksum: \".*\"/checksum: \"$CHECKSUM\"/" Package.swift
 
 echo "✅ YttriumCore configuration updated successfully!"
-echo "YttriumUtils configuration left unchanged." 

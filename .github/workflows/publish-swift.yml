@@ -1,4 +1,7 @@
-name: Publish Swift Core Release
+name: Publish Swift Release
+
+# Single Swift publish: creates release <version> (and its tag, at the merge
+# commit of the core release PR) with the core and the YttriumUtils assets.
 
 on:
   pull_request:
@@ -52,7 +55,7 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Swift Core release version: ${VERSION}" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Download Release Artifacts (from release-swift)
+      - name: Download Core Artifacts (from release-swift)
         id: download_dedicated
         continue-on-error: true
         uses: dawidd6/action-download-artifact@v16
@@ -62,7 +65,7 @@ jobs:
           workflow: release-swift.yml
           workflow_conclusion: success
           github_token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Download Release Artifacts (from release-all)
+      - name: Download Core Artifacts (from release-all)
         if: steps.download_dedicated.outcome == 'failure'
         uses: dawidd6/action-download-artifact@v16
         with:
@@ -72,74 +75,100 @@ jobs:
           workflow_conclusion: success
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Download Utils Artifacts (from release-swift-utils)
+        id: download_utils_dedicated
+        continue-on-error: true
+        uses: dawidd6/action-download-artifact@v16
+        with:
+          name: swift-utils-release-${{ steps.version.outputs.version }}
+          path: Output/
+          workflow: release-swift-utils.yml
+          workflow_conclusion: success
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Download Utils Artifacts (from release-all)
+        if: steps.download_utils_dedicated.outcome == 'failure'
+        uses: dawidd6/action-download-artifact@v16
+        with:
+          name: swift-utils-release-${{ steps.version.outputs.version }}
+          path: Output/
+          workflow: release-all.yml
+          workflow_conclusion: success
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Every Swift release must carry the core zip and all three Utils assets.
+      # Never publish a release without them.
       - name: Verify Downloaded Artifacts
+        id: verify
         run: |
           ls -lh Output/
-          if [ ! -f "Output/libyttrium.xcframework.zip" ]; then
-            echo "::error::Missing libyttrium.xcframework.zip"
+          MISSING=0
+          for f in \
+            libyttrium.xcframework.zip \
+            libyttrium-utils.xcframework.zip \
+            libyttrium-utils.xcframework.zip.sha256 \
+            YttriumUtils.swift; do
+            if [ ! -s "Output/$f" ]; then
+              echo "::error::Missing release asset: $f"
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
             exit 1
           fi
-          echo "✅ Release artifacts downloaded successfully" >> "$GITHUB_STEP_SUMMARY"
+
+          EXPECTED=$(tr -d '[:space:]' < Output/libyttrium-utils.xcframework.zip.sha256)
+          ACTUAL=$(swift package compute-checksum Output/libyttrium-utils.xcframework.zip)
+          if [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "::error::Utils checksum mismatch: .sha256 has $EXPECTED, zip is $ACTUAL"
+            exit 1
+          fi
+          echo "utils_checksum=$ACTUAL" >> "$GITHUB_OUTPUT"
+          echo "✅ Release artifacts downloaded and verified" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create Release and Upload Assets
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.version }}
+          target_commitish: ${{ github.event.pull_request.merge_commit_sha }}
           name: Yttrium ${{ steps.version.outputs.version }}
           draft: false
           prerelease: false
           files: |
             Output/libyttrium.xcframework.zip
+            Output/libyttrium-utils.xcframework.zip
+            Output/libyttrium-utils.xcframework.zip.sha256
+            Output/YttriumUtils.swift
           body: |
             ## Yttrium ${{ steps.version.outputs.version }}
-            
-            Swift Package Manager and CocoaPods release for Yttrium Core.
-            
+
+            Swift Package Manager release for Yttrium.
+
             ### Installation
-            
+
             **Swift Package Manager:**
             ```swift
             dependencies: [
                 .package(url: "https://github.com/reown-com/yttrium", from: "${{ steps.version.outputs.version }}")
             ]
             ```
+
+            ### YttriumUtils
+
+            `YttriumUtils` is not a product of the `yttrium` package. To use it, declare it in your own `Package.swift`, using the assets of this release (`libyttrium-utils.xcframework.zip`, its `.sha256` and `YttriumUtils.swift`):
+
+            ```swift
+            .binaryTarget(
+                name: "YttriumUtilsXCFramework",
+                url: "https://github.com/reown-com/yttrium/releases/download/${{ steps.version.outputs.version }}/libyttrium-utils.xcframework.zip",
+                checksum: "${{ steps.verify.outputs.utils_checksum }}"
+            ),
+            .target(
+                name: "YttriumUtils",
+                dependencies: ["YttriumUtilsXCFramework"],
+                path: "Sources/YttriumUtils" // YttriumUtils.swift from this release
+            ),
+            ```
+
+            Then depend on `"YttriumUtils"` instead of `.product(name: "YttriumUtils", package: "yttrium")`. `import YttriumUtils` keeps working. Always take the zip and `YttriumUtils.swift` from the same release.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Publish CocoaPods
-        env:
-          COCOAPODS_TRUNK_TOKEN: ${{ secrets.COCOAPODS_TRUNK_TOKEN }}
-          POD_NAME: YttriumWrapper
-          POD_VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          # pod trunk push is "publish, then verify the LICENSE URL via GitHub
-          # API". When that post-publish verification times out the spec has
-          # already been accepted but the command exits non-zero, and any
-          # retry fails with "duplicate entry". Detect that case and treat it
-          # as success.
-          set +e
-          pod trunk push "${POD_NAME}.podspec" --allow-warnings
-          PUSH_EXIT=$?
-          set -e
-
-          if [ $PUSH_EXIT -eq 0 ]; then
-            exit 0
-          fi
-
-          echo "::warning::pod trunk push exited ${PUSH_EXIT} — checking whether ${POD_NAME} ${POD_VERSION} landed on trunk anyway"
-          TRUNK_JSON=$(curl -sf --max-time 30 --retry 3 --retry-delay 2 \
-            "https://trunk.cocoapods.org/api/v1/pods/${POD_NAME}") || {
-              echo "::error::pod trunk push failed (exit ${PUSH_EXIT}) and trunk API unreachable"
-              exit $PUSH_EXIT
-            }
-
-          if echo "$TRUNK_JSON" | jq -e --arg v "$POD_VERSION" \
-               '.versions | map(.name) | index($v)' >/dev/null; then
-            echo "::notice::${POD_NAME} ${POD_VERSION} is on trunk; treating post-publish verification failure as success"
-            echo "✅ ${POD_NAME} ${POD_VERSION} published (recovered from post-publish verification timeout)" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-
-          echo "::error::pod trunk push failed (exit ${PUSH_EXIT}) and ${POD_VERSION} is not on trunk"
-          exit $PUSH_EXIT
-
