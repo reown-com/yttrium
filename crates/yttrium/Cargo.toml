@@ -81,13 +81,16 @@ solana = [
     "dep:const_format",
 ]
 sui = [
-    "dep:sui_sdk",
-    "dep:sui_keys",
-    "dep:sui_shared_crypto",
-    "dep:fastcrypto",
+    "dep:sui-sdk-types",
+    "dep:sui-crypto",
+    "dep:sui-rpc",
+    "dep:slip10_ed25519",
+    "dep:p256",
     "dep:rand",
     "dep:bcs",
     "dep:tiny-bip39",
+    "dep:data-encoding",
+    "data-encoding/alloc",
 ]
 stacks = ["dep:stacks-rs", "dep:bip32", "dep:stacks_secp256k1", "dep:rand"]
 ton = ["dep:ton_lib", "dep:ed25519-dalek", "dep:rand", "dep:data-encoding"]
@@ -283,11 +286,11 @@ quinn = { workspace = true, optional = true, default-features = false }
 const_format = { workspace = true, optional = true }
 
 # SUI
-sui_sdk = { workspace = true, optional = true }
-sui_types = { workspace = true, optional = true }
-sui_keys = { workspace = true, optional = true }
-sui_shared_crypto = { workspace = true, optional = true }
-fastcrypto = { workspace = true, optional = true }
+sui-sdk-types = { workspace = true, optional = true }
+sui-crypto = { workspace = true, optional = true }
+sui-rpc = { workspace = true, optional = true }
+slip10_ed25519 = { workspace = true, optional = true }
+p256 = { workspace = true, optional = true }
 bcs = { workspace = true, optional = true }
 tiny-bip39 = { workspace = true, optional = true }
 
