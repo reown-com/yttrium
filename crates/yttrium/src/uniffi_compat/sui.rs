@@ -476,15 +476,11 @@ fn gas_coin_count(
     budget: u64,
     kind: &TransactionKind,
 ) -> Option<usize> {
-    let uses_gas_coin = uses_gas_coin(kind);
     match coins_covering(balances.iter().copied(), budget) {
-        // Commands can spend the gas coin beyond the budget, so merge every
-        // coin into it.
-        Some(_) if uses_gas_coin => Some(balances.len()),
         Some(count) => Some(count),
         // Owned inputs give replay protection, so the address balance can
         // pay without a ValidDuring expiration. It can't back the gas coin.
-        None if !uses_gas_coin && has_owned_input(kind) => Some(0),
+        None if !uses_gas_coin(kind) && has_owned_input(kind) => Some(0),
         None => None,
     }
 }
@@ -507,6 +503,8 @@ fn uses_gas_coin(kind: &TransactionKind) -> bool {
             }
             Command::MakeMoveVector(v) => v.elements.iter().collect(),
             Command::Upgrade(u) => vec![&u.ticket],
+            Command::Publish(_) => vec![],
+            // `Command` is non_exhaustive, so a wildcard is required.
             _ => vec![],
         };
         args.into_iter().any(|arg| matches!(arg, Argument::Gas))
@@ -1223,15 +1221,20 @@ mod tests {
         assert_eq!(gas_coin_count(&[5, 3, 2], 8, &plain), Some(2));
         assert_eq!(gas_coin_count(&[5, 3, 2], 11, &plain), None);
 
-        let mut owned = plain.clone();
-        let TransactionKind::ProgrammableTransaction(ptb) = &mut owned else {
-            unreachable!()
+        let with_owned_input = |kind: &TransactionKind| {
+            let mut kind = kind.clone();
+            let TransactionKind::ProgrammableTransaction(ptb) = &mut kind
+            else {
+                unreachable!()
+            };
+            ptb.inputs.push(Input::ImmutableOrOwned(ObjectReference::new(
+                Address::TWO,
+                1,
+                Digest::ZERO,
+            )));
+            kind
         };
-        ptb.inputs.push(Input::ImmutableOrOwned(ObjectReference::new(
-            Address::TWO,
-            1,
-            Digest::ZERO,
-        )));
+        let owned = with_owned_input(&plain);
         assert_eq!(gas_coin_count(&[5, 3, 2], 8, &owned), Some(2));
         assert_eq!(gas_coin_count(&[5, 3, 2], 11, &owned), Some(0));
         assert_eq!(gas_coin_count(&[], 1, &owned), Some(0));
@@ -1239,8 +1242,14 @@ mod tests {
         // Splits and transfers from the gas coin.
         let split = kind_of(LEGACY_TX);
         assert!(uses_gas_coin(&split));
-        assert_eq!(gas_coin_count(&[5, 3, 2], 5, &split), Some(3));
+        assert_eq!(gas_coin_count(&[5, 3, 2], 5, &split), Some(1));
+        assert_eq!(gas_coin_count(&[5, 3, 2], 8, &split), Some(2));
         assert_eq!(gas_coin_count(&[5, 3, 2], 11, &split), None);
+        // The address balance can't back the gas coin.
+        assert_eq!(
+            gas_coin_count(&[5, 3, 2], 11, &with_owned_input(&split)),
+            None
+        );
     }
 
     #[test]
