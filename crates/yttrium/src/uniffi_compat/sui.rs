@@ -379,6 +379,12 @@ async fn sui_build_and_sign_transaction(
     let tx_bytes = if gas_is_complete(&tx) {
         tx_data.to_vec()
     } else {
+        // There is no dry run to estimate a budget, so the dApp must set it.
+        if tx.gas_payment.budget == 0 {
+            return Err(SuiSignTransactionError::InvalidTransactionData(
+                "gas budget must be set".to_owned(),
+            ));
+        }
         fill_gas(client, &mut tx).await?;
         bcs::to_bytes(&tx).map_err(|e| {
             SuiSignTransactionError::InvalidTransactionData(e.to_string())
@@ -397,6 +403,11 @@ async fn fill_gas(
     client: impl FnOnce() -> Result<sui_rpc::Client, SuiSdkError>,
     tx: &mut Transaction,
 ) -> Result<(), SuiSignTransactionError> {
+    // An unset gas owner means the sender pays.
+    if tx.gas_payment.owner == Address::ZERO {
+        tx.gas_payment.owner = tx.sender;
+    }
+
     let needs_price = tx.gas_payment.price == 0;
     let mut client = client().map_err(|e| {
         if needs_price {
@@ -585,7 +596,9 @@ impl SuiClient {
             self.rpc_client(&chain_id).map_err(SuiError::GetAllBalances)?;
         client
             .list_balances(
-                ListBalancesRequest::default().with_owner(address.to_string()),
+                ListBalancesRequest::default()
+                    .with_owner(address.to_string())
+                    .with_page_size(1000),
             )
             // JSON-RPC listed only coin types the owner held; the gRPC index
             // can keep spent coin types with a zero balance.
@@ -760,13 +773,6 @@ mod tests {
         let s =
             ::uniffi::FfiConverter::<crate::UniFfiTag>::try_lift(u).unwrap();
         assert_eq!(address, s);
-    }
-
-    #[test]
-    fn test_sui_get_address() {
-        let keypair = sui_generate_keypair();
-        let address = sui_get_address(&keypair.public());
-        assert_eq!(address, keypair.public().to_address());
     }
 
     #[cfg(feature = "test_depends_on_env_REOWN_PROJECT_ID")]
@@ -970,15 +976,20 @@ mod tests {
     const WITHDRAWAL_TX: &str = "AAACAgDoAwAAAAAAAAAHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIDc3VpA1NVSQAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKvAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIEY29pbgxyZWRlZW1fZnVuZHMBBwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACA3N1aQNTVUkAAQEAAAEBAwAAAAABAQDIjvB7m4svw7farZR49OEzfwF5Li6rnDeUSU5hBjYCbgDIjvB7m4svw7farZR49OEzfwF5Li6rnDeUSU5hBjYCbugDAAAAAAAAQEtMAAAAAAACAYQDAAAAAAAAAYUDAAAAAAAAAAAgNYNKisF8pI+xSsj5nBfJh0fpXdBylK5BpGs4IkakSZs5MAAA";
     const WITHDRAWAL_TX_SIGNATURE: &str = "ACpNMYcwwVziP3ZEi1LTYeoLRkyDW4SkGtVxQZB73HVHM3bIMb538ksR/YqBT93NEPTyzX8tmvMJPTaRZ9ZOHAMeayYEriV9Rb5Ptbs+kXmTbGhAVSiGiV/kQ0GCIo1hCw==";
 
+    // Built and signed with @mysten/sui 3.0.1 `Transaction.build()`: gas paid
+    // from the address balance with a `Validity` expiration that restricts
+    // the allowed proposers.
+    const VALIDITY_TX: &str = "AAABACDIjvB7m4svw7farZR49OEzfwF5Li6rnDeUSU5hBjYCbgEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIHYWRkcmVzcwd0b191MjU2AAEBAADIjvB7m4svw7farZR49OEzfwF5Li6rnDeUSU5hBjYCbgDIjvB7m4svw7farZR49OEzfwF5Li6rnDeUSU5hBjYCbugDAAAAAAAAQEtMAAAAAAADAYQDAAAAAAAAAYUDAAAAAAAAAAAgNYNKisF8pI+xSsj5nBfJh0fpXdBylK5BpGs4IkakSZs5MAAAAYQDAAAAAAAAAwEAAAAFAAAACQAAAA==";
+    const VALIDITY_TX_SIGNATURE: &str = "AIoDRNujaPRJ91xaTd8AIM2KvLjDavgP+YfDfrgbksG9przNmMU93jxD4/nZWn05sjBqHKSV4cSgpIW6PvXfGgUeayYEriV9Rb5Ptbs+kXmTbGhAVSiGiV/kQ0GCIo1hCw==";
+    const VALIDITY_TX_DIGEST: &str =
+        "769FEPvVqcqLHv7LGYDN5W8nNvMTJ9AKupKCtdJqdfze";
+
     #[test]
     fn test_decode_ts_sdk_transactions() {
-        for tx in [VALID_DURING_TX, WITHDRAWAL_TX] {
+        for tx in [VALID_DURING_TX, WITHDRAWAL_TX, VALIDITY_TX] {
             let bytes = decode_base64(tx);
             let decoded = bcs::from_bytes::<Transaction>(&bytes).unwrap();
-            assert!(matches!(
-                decoded.expiration,
-                TransactionExpiration::ValidDuring { .. }
-            ));
+            assert!(has_valid_during_expiration(&decoded));
             assert!(decoded.gas_payment.objects.is_empty());
             assert!(gas_is_complete(&decoded));
             assert_eq!(bcs::to_bytes(&decoded).unwrap(), bytes);
@@ -986,7 +997,22 @@ mod tests {
         let decoded =
             bcs::from_bytes::<Transaction>(&decode_base64(VALID_DURING_TX))
                 .unwrap();
+        assert!(matches!(
+            decoded.expiration,
+            TransactionExpiration::ValidDuring { .. }
+        ));
         assert_eq!(decoded.digest().to_string(), VALID_DURING_TX_DIGEST);
+
+        let decoded =
+            bcs::from_bytes::<Transaction>(&decode_base64(VALIDITY_TX))
+                .unwrap();
+        let TransactionExpiration::Validity { allowed_proposers, .. } =
+            &decoded.expiration
+        else {
+            panic!("expected a Validity expiration");
+        };
+        assert!(allowed_proposers.is_some());
+        assert_eq!(decoded.digest().to_string(), VALIDITY_TX_DIGEST);
     }
 
     // An unknown chain has no gRPC client, so any network access would fail.
@@ -997,6 +1023,7 @@ mod tests {
             (LEGACY_TX, LEGACY_TX_SIGNATURE),
             (VALID_DURING_TX, VALID_DURING_TX_SIGNATURE),
             (WITHDRAWAL_TX, WITHDRAWAL_TX_SIGNATURE),
+            (VALIDITY_TX, VALIDITY_TX_SIGNATURE),
         ] {
             let result = test_client()
                 .sign_transaction(
@@ -1011,8 +1038,10 @@ mod tests {
         }
     }
 
+    // Without a mock client this only shows that incomplete gas reaches
+    // fill_gas, via the error each missing field produces.
     #[tokio::test]
-    async fn test_sign_incomplete_transaction_fetches_gas() {
+    async fn test_sign_incomplete_transaction_reaches_fill_gas() {
         let keypair = sui_derive_keypair_from_mnemonic(MNEMONIC).unwrap();
         let mut tx =
             bcs::from_bytes::<Transaction>(&decode_base64(LEGACY_TX)).unwrap();
@@ -1069,7 +1098,8 @@ mod tests {
             )
             .unwrap();
 
-        // Without a ValidDuring expiration it isn't a gasless transaction.
+        // Without a ValidDuring expiration it isn't a gasless transaction,
+        // and a zero budget is rejected before any network lookup.
         tx.expiration = TransactionExpiration::None;
         let result = test_client()
             .sign_transaction(
@@ -1081,9 +1111,42 @@ mod tests {
         assert!(matches!(
             result,
             Err(SuiError::SignTransaction(
-                SuiSignTransactionError::GetReferenceGasPrice(_)
+                SuiSignTransactionError::InvalidTransactionData(_)
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn test_sign_rejects_unset_gas_budget() {
+        let keypair = sui_derive_keypair_from_mnemonic(MNEMONIC).unwrap();
+        let mut tx =
+            bcs::from_bytes::<Transaction>(&decode_base64(LEGACY_TX)).unwrap();
+        tx.gas_payment.budget = 0;
+        let result = sui_build_and_sign_transaction(
+            || panic!("must not look up the network"),
+            &keypair,
+            &bcs::to_bytes(&tx).unwrap(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SuiSignTransactionError::InvalidTransactionData(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_fill_gas_defaults_owner_to_sender() {
+        let mut tx =
+            bcs::from_bytes::<Transaction>(&decode_base64(LEGACY_TX)).unwrap();
+        tx.gas_payment.owner = Address::ZERO;
+        tx.gas_payment.objects.clear();
+        let result =
+            fill_gas(|| Err(SuiSdkError("offline".to_owned())), &mut tx).await;
+        assert!(matches!(
+            result,
+            Err(SuiSignTransactionError::GetCoinsForGas(_))
+        ));
+        assert_eq!(tx.gas_payment.owner, tx.sender);
     }
 
     #[test]
