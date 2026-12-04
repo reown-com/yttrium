@@ -12,7 +12,7 @@ use {
         types::{
             ConnectResult, Namespaces, ProposalParams, RpcError, RpcRequest,
             RpcResponse, Session, SessionEventData, SessionProposal,
-            SignConfig, SignError, SignEvent,
+            SignConfig, SignError, SignEvent, TagCheck,
         },
     },
     crate::{
@@ -1931,26 +1931,45 @@ impl Inner {
         // carry an App Signature: a request under another tag (e.g. a
         // `wc_sessionRequest` as an event or ping) could dodge that. Methods
         // outside the tag table are answered `method not found` below;
-        // responses are matched to our own requests by id.
-        if is_request(&rpc)
+        // responses are matched to our own requests by id. `tag_check`
+        // decides: `off` skips it, `observe` reports and goes on, `enforce`
+        // reports and drops.
+        let tag_check = self.cfg.tag_check;
+        if tag_check != TagCheck::Off
+            && is_request(&rpc)
             && let Some(expected) = rpc["method"].as_str().and_then(method_tag)
             && expected != tag
         {
-            drop(st);
-            self.stats.invalid_dropped.fetch_add(1, Ordering::Relaxed);
             let rid = rpc["id"].as_i64();
-            self.emit(SignEvent::TagMismatch {
-                topic: id.into(),
-                id: rid,
-                method: rpc["method"].as_str().map(str::to_string),
-                tag,
-                expected_tag: expected,
-                reason: "tag_mismatch".into(),
-            });
-            if let Some(rid) = rid {
-                self.answer_with_error(id, tag, rid, "tag_mismatch");
+            let method = rpc["method"].as_str().map(str::to_string);
+            if tag_check == TagCheck::Observe {
+                log::debug!(
+                    "tag_mismatch (observed): {method:?} {rid:?} on {id} came under tag {tag}, not {expected}"
+                );
+                self.emit(SignEvent::TagMismatch {
+                    topic: id.into(),
+                    id: rid,
+                    method,
+                    tag,
+                    expected_tag: expected,
+                    reason: "tag_mismatch".into(),
+                });
+            } else {
+                drop(st);
+                self.stats.invalid_dropped.fetch_add(1, Ordering::Relaxed);
+                self.emit(SignEvent::TagMismatch {
+                    topic: id.into(),
+                    id: rid,
+                    method,
+                    tag,
+                    expected_tag: expected,
+                    reason: "tag_mismatch".into(),
+                });
+                if let Some(rid) = rid {
+                    self.answer_with_error(id, tag, rid, "tag_mismatch");
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         let Ok((verification, statement_invalid)) =
             app_verification(app_metadata, &plaintext, &self.statement_ctx())

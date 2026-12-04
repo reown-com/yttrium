@@ -20,7 +20,7 @@ pub use {
         types::{
             ConnectResult, Namespace, Namespaces, ProposalParams, RpcError,
             RpcRequest, RpcResponse, Session, SessionEventData,
-            SessionProposal, SignConfig, SignError, SignEvent,
+            SessionProposal, SignConfig, SignError, SignEvent, TagCheck,
         },
     },
     host::{

@@ -113,6 +113,7 @@ pub async fn node(hosts: &[String], o: Opts) -> Node {
         storage_prefix: "wc3:".into(),
         first_line_timeout_ms: Some(1500),
         statement_keys: None,
+        tag_check: Default::default(),
     };
     let client = SignClient::init(
         cfg,

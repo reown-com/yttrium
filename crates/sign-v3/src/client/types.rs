@@ -38,6 +38,31 @@ pub struct SignConfig {
     /// development and tests.
     #[serde(default)]
     pub statement_keys: Option<HashMap<String, StatementJwk>>,
+    /// What to do with a request that comes under another method's tag
+    /// (e.g. a `wc_sessionRequest` sent as an event). Defaults to `observe`.
+    #[serde(default)]
+    pub tag_check: TagCheck,
+}
+
+/// The check that a received request came under its method's tag. The
+/// Relay can't read a sealed method, so it decides from the tag whether a
+/// message must carry an App Signature: a request under another tag could
+/// dodge that.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(rename_all = "lowercase")]
+pub enum TagCheck {
+    /// No check.
+    Off,
+    /// Report a mismatch (the `tag_mismatch` event and a debug log), and
+    /// handle the request as usual.
+    #[default]
+    Observe,
+    /// Report a mismatch, drop the request and answer it with a
+    /// `tag_mismatch` error.
+    Enforce,
 }
 
 fn default_prefix() -> String {
@@ -346,9 +371,10 @@ pub enum SignEvent {
     },
     /// A request whose message tag isn't its method's tag (`expected_tag`),
     /// e.g. a `wc_sessionRequest` sent as an event. The Relay decides from
-    /// the tag whether a message must be signed, so it could dodge that. It
-    /// was dropped and answered with a `tag_mismatch` error. `reason` is
-    /// always `tag_mismatch`.
+    /// the tag whether a message must be signed, so it could dodge that.
+    /// With `tag_check` `enforce` it was dropped and answered with a
+    /// `tag_mismatch` error; with `observe` it's handled as usual. Never
+    /// sent with `off`. `reason` is always `tag_mismatch`.
     TagMismatch {
         topic: String,
         id: Option<i64>,

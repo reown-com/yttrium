@@ -5,7 +5,7 @@ use {
     crate::{
         AppSignatureError, AppSignatureRequest, AppSigner, AppVerification,
         Listener, MemoryStorage, Namespace, Namespaces, ProposalParams,
-        RpcRequest, SignClient, SignConfig, SignEvent,
+        RpcRequest, SignClient, SignConfig, SignEvent, TagCheck,
         protocol::{
             encoding::{b64u, from_b64u},
             statement,
@@ -208,6 +208,14 @@ impl Events {
 }
 
 async fn client(relay: &Arc<FakeRelay>, events: Arc<Events>) -> SignClient {
+    client_with(relay, events, TagCheck::default()).await
+}
+
+async fn client_with(
+    relay: &Arc<FakeRelay>,
+    events: Arc<Events>,
+    tag_check: TagCheck,
+) -> SignClient {
     let cfg = SignConfig {
         hosts: vec!["https://relay.test".into()],
         audience: None,
@@ -227,6 +235,7 @@ async fn client(relay: &Arc<FakeRelay>, events: Arc<Events>) -> SignClient {
         storage_prefix: "t:".into(),
         first_line_timeout_ms: None,
         statement_keys: Some(crate::protocol::statement::testing::trusted()),
+        tag_check,
     };
     SignClient::init_with_http(
         cfg,
@@ -633,6 +642,14 @@ struct Connected {
 
 impl Connected {
     async fn new(signed_proposal: bool) -> Self {
+        Self::with_tag_check(signed_proposal, TagCheck::default()).await
+    }
+
+    /// The wallet with `tag_check`.
+    async fn with_tag_check(
+        signed_proposal: bool,
+        tag_check: TagCheck,
+    ) -> Self {
         let relay = Arc::new(FakeRelay::default());
         let app = client(&relay, Default::default()).await;
         let signer = Arc::new(TestSigner::default());
@@ -648,7 +665,7 @@ impl Connected {
             json!({ "origin": "https://app.example" }),
         );
         let events = Arc::new(Events::default());
-        let wallet = client(&relay, events.clone()).await;
+        let wallet = client_with(&relay, events.clone(), tag_check).await;
         let p = wallet.pair(uri).await.unwrap();
         let mut accounts = params().required_namespaces;
         accounts.get_mut("eip155").unwrap().accounts =
@@ -875,7 +892,7 @@ impl Connected {
 #[tokio::test]
 async fn a_request_under_another_methods_tag_is_dropped() {
     use crate::protocol::types::tags;
-    let c = Connected::new(false).await;
+    let c = Connected::with_tag_check(false, TagCheck::Enforce).await;
     let session_request = |id: i64| {
         json!({ "id": id, "jsonrpc": "2.0", "method": "wc_sessionRequest", "params": {
             "chainId": "eip155:1",
@@ -956,4 +973,63 @@ async fn a_request_under_another_methods_tag_is_dropped() {
         .unwrap()
         .unwrap();
     assert_eq!(result.unwrap(), json!("0xsig"));
+}
+
+fn session_request_rpc(id: i64) -> Value {
+    json!({ "id": id, "jsonrpc": "2.0", "method": "wc_sessionRequest", "params": {
+        "chainId": "eip155:1",
+        "request": { "method": "personal_sign", "params": ["0x68", "0xabc"] },
+    } })
+}
+
+#[test]
+fn tag_check_defaults_to_observe() {
+    assert_eq!(TagCheck::default(), TagCheck::Observe);
+    let cfg: SignConfig = serde_json::from_value(json!({
+        "hosts": ["https://relay.test"],
+        "projectId": "p",
+        "metadata": { "name": "", "description": "", "url": "", "icons": [] },
+    }))
+    .unwrap();
+    assert_eq!(cfg.tag_check, TagCheck::Observe);
+    for (s, mode) in [
+        ("off", TagCheck::Off),
+        ("observe", TagCheck::Observe),
+        ("enforce", TagCheck::Enforce),
+    ] {
+        assert_eq!(serde_json::from_value::<TagCheck>(json!(s)).unwrap(), mode);
+        assert_eq!(serde_json::to_value(mode).unwrap(), json!(s));
+    }
+}
+
+#[tokio::test]
+async fn observe_reports_a_tag_mismatch_and_shows_the_request() {
+    use crate::protocol::types::tags;
+    let c = Connected::new(false).await;
+    // A wc_sessionRequest sent as an event: reported, still shown, not
+    // answered with an error.
+    let event = c.send_under(1, tags::EVENT, session_request_rpc(201)).await;
+    assert_eq!(c.shown(), vec![event]);
+    assert_eq!(
+        c.tag_mismatches(),
+        vec![(
+            Some(event),
+            Some("wc_sessionRequest".into()),
+            tags::EVENT,
+            tags::REQUEST
+        )]
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(c.relay.bodies("POST", &Connected::path()).len(), 1);
+}
+
+#[tokio::test]
+async fn off_skips_the_tag_check() {
+    use crate::protocol::types::tags;
+    let c = Connected::with_tag_check(false, TagCheck::Off).await;
+    let event = c.send_under(1, tags::EVENT, session_request_rpc(301)).await;
+    assert_eq!(c.shown(), vec![event]);
+    assert!(c.tag_mismatches().is_empty());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(c.relay.bodies("POST", &Connected::path()).len(), 1);
 }

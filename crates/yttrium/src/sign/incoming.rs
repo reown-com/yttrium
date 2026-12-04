@@ -2,7 +2,7 @@ use {
     crate::sign::{
         client::MaybeVerifiedRequest,
         client_errors::RequestError,
-        client_types::{Session, TransportType},
+        client_types::{Session, TagCheck, TransportType},
         envelope_type0,
         protocol_types::{
             GenericJsonRpcMessage, GenericJsonRpcResponse,
@@ -62,8 +62,9 @@ pub struct TagMismatch {
 /// (`wc_sessionRequest` under 1108, and so on). The Relay can't read the
 /// encrypted method, so it decides from the tag whether a Sign v2 message must
 /// carry an App Signature: a request under another tag (e.g. an unsigned
-/// `wc_sessionRequest` under 1109) could dodge that, so it's dropped. A
-/// missing tag (0) counts as a mismatch. Methods outside the tag table are
+/// `wc_sessionRequest` under 1109) could dodge that. `handle` drops it or
+/// only logs it, per the client's `TagCheck`. A missing tag (0) counts as a
+/// mismatch. Methods outside the tag table are
 /// left to the method dispatch. Only requests are checked: responses are
 /// matched to our own requests by id.
 pub fn check_request_tag(method: &str, tag: u32) -> Result<(), TagMismatch> {
@@ -88,6 +89,7 @@ pub async fn handle(
         tokio::sync::oneshot::Sender<Result<Response, RequestError>>,
     )>,
     probe_group: Option<String>,
+    tag_check: TagCheck,
 ) -> Result<(), HandleError> {
     // WARNING: This function must complete in <4s not including network latency, so don't do blocking operations such as network requests
 
@@ -134,13 +136,21 @@ pub async fn handle(
             let request_id = request.id;
             let method = request.method;
 
-            check_request_tag(&method, sub_msg.data.tag).map_err(|e| {
-                tracing::warn!(
-                    "dropped {method} {request_id:?} on {:?}: {e}",
+            if tag_check != TagCheck::Off
+                && let Err(e) = check_request_tag(&method, sub_msg.data.tag)
+            {
+                if tag_check == TagCheck::Enforce {
+                    tracing::warn!(
+                        "dropped {method} {request_id:?} on {:?}: {e}",
+                        sub_msg.data.topic
+                    );
+                    return Err(HandleError::Dropped(e.to_string()));
+                }
+                tracing::debug!(
+                    "observed {method} {request_id:?} on {:?}: {e}",
                     sub_msg.data.topic
                 );
-                HandleError::Dropped(e.to_string())
-            })?;
+            }
 
             let exists =
                 storage.does_json_rpc_exist(request_id).map_err(|e| {

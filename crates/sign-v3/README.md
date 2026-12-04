@@ -247,7 +247,8 @@ Config, as JSON for the web and React Native. On native, the same fields make up
   "metadata": { "name": "My dApp", "description": "…", "url": "https://dapp.example", "icons": [] },
   "versions": [3],
   "requireDapp": "none",
-  "storagePrefix": "wc3:"
+  "storagePrefix": "wc3:",
+  "tagCheck": "observe"
 }
 ```
 
@@ -256,6 +257,7 @@ Only `hosts`, `projectId` and `metadata` are required. The optional fields:
 - **`requireDapp`:** the wallet's policy, `none`, `monitored` or `sealed`.
 - **`storagePrefix`:** the prefix on every storage key.
 - **`audience`:** the Relay URL the JWT is signed for, when `hosts` points at a proxy.
+- **`tagCheck`:** what to do with a request whose message tag isn't its method's tag (e.g. a `wc_sessionRequest` sent as an event), which could dodge the Relay's App Signature rules: `off` (no check), `observe` (the default: fire `tag_mismatch`, log it at debug and handle the request as usual) or `enforce` (fire `tag_mismatch`, drop the request and answer it with a `tag_mismatch` error).
 
 **Free-form values.** Three values depend on the RPC method or event rather than on the protocol: a request's `params`, a response's `result` and an event's `data`. In the JSON facade they're ordinary JSON. In Rust, Swift and Kotlin they're JSON strings, as v2's Kotlin SDK passes request params. Everything else is typed everywhere.
 
@@ -447,6 +449,7 @@ The listener receives one object per event, tagged by `type`, with camelCase fie
 | `app_signature_mismatch` | `topic`, `id`, `method` | A received message or proposal whose App Signature is for another one was dropped |
 | `app_signature_required` | `topic`, `id`, `method`, `domain` | Wallet: an unsigned request on a session pinned to `domain` was dropped |
 | `app_signature_domain_changed` | `topic`, `id`, `method`, `domain`, `signedBy` | Wallet: a request signed by `signedBy` on a session pinned to `domain` was dropped |
+| `tag_mismatch` | `topic`, `id`, `method`, `tag`, `expectedTag`, `reason` | A request came under another method's tag. Dropped and answered with an error under `tagCheck` `enforce`; handled as usual under `observe` (the default); never fired under `off` |
 | `cursor_expired` | none | Events were lost; every session was closed |
 | `clock_skew` | `skewS` | The device clock is off by more than 5 minutes; the Relay's time is used |
 

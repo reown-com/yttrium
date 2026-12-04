@@ -2,7 +2,7 @@
 
 use {
     crate::sign::{
-        client_types::Session,
+        client_types::{Session, TagCheck},
         incoming::{HandleError, TagMismatch, check_request_tag, handle},
         protocol_types::{Metadata, ProtocolRpcId},
         relay::IncomingSessionMessage,
@@ -60,15 +60,20 @@ struct Wallet {
         tokio::sync::mpsc::UnboundedReceiver<(Topic, IncomingSessionMessage)>,
     events_tx:
         tokio::sync::mpsc::UnboundedSender<(Topic, IncomingSessionMessage)>,
+    tag_check: TagCheck,
 }
 
 impl Wallet {
     fn new() -> Self {
+        Self::with_tag_check(TagCheck::Enforce)
+    }
+
+    fn with_tag_check(tag_check: TagCheck) -> Self {
         let storage = Arc::new(MySessionStore::new());
         let topic = topic_from_sym_key(&SYM_KEY);
         storage.add_session(session(topic.clone())).unwrap();
         let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
-        Self { storage, topic, events, events_tx }
+        Self { storage, topic, events, events_tx, tag_check }
     }
 
     /// Hands the wallet `message` as the Relay delivers it, under `tag`
@@ -99,6 +104,7 @@ impl Wallet {
             self.events_tx.clone(),
             priority_tx,
             None,
+            self.tag_check,
         )
         .await
     }
@@ -195,5 +201,41 @@ async fn lets_responses_through_under_any_tag() {
         let response = json!({ "id": 9, "jsonrpc": "2.0", "result": true });
         let result = wallet.deliver(response, tag).await;
         assert!(!is_tag_mismatch(&result), "tag {tag}: {result:?}");
+    }
+}
+
+#[test]
+fn tag_check_defaults_to_observe() {
+    assert_eq!(TagCheck::default(), TagCheck::Observe);
+    for (s, mode) in [
+        ("off", TagCheck::Off),
+        ("observe", TagCheck::Observe),
+        ("enforce", TagCheck::Enforce),
+    ] {
+        assert_eq!(serde_json::from_value::<TagCheck>(json!(s)).unwrap(), mode);
+    }
+}
+
+/// `observe` and `off` hand a request under another tag to the wallet as
+/// usual.
+#[tokio::test]
+async fn observe_and_off_pass_a_request_under_another_tag() {
+    for mode in [TagCheck::Observe, TagCheck::Off] {
+        let mut wallet = Wallet::with_tag_check(mode);
+        let delete = request(
+            1,
+            "wc_sessionDelete",
+            json!({ "code": 6000, "message": "User disconnected." }),
+        );
+        let result = wallet.deliver(delete, 1113).await;
+        assert!(result.is_ok(), "{mode:?}: {result:?}");
+        assert!(!wallet.has_session(), "{mode:?}");
+        assert!(
+            matches!(
+                wallet.events.try_recv(),
+                Ok((_, IncomingSessionMessage::Disconnect(..)))
+            ),
+            "{mode:?}"
+        );
     }
 }
