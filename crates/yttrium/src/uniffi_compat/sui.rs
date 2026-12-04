@@ -12,12 +12,12 @@ use {
         UserSignature as UserSignatureProto,
     },
     sui_sdk_types::{
-        Address, Digest, Ed25519PublicKey, Input, Intent, IntentAppId,
-        IntentScope, IntentVersion, MultisigMemberPublicKey, ObjectReference,
-        PersonalMessage, Secp256k1PublicKey, Secp256r1PublicKey,
-        Secp256r1Signature, SignatureScheme, SigningDigest, SimpleSignature,
-        StructTag, Transaction, TransactionExpiration, TransactionKind,
-        TypeTag, UserSignature, hash::Hasher,
+        Address, Argument, Command, Digest, Ed25519PublicKey, Input, Intent,
+        IntentAppId, IntentScope, IntentVersion, MultisigMemberPublicKey,
+        ObjectReference, PersonalMessage, Secp256k1PublicKey,
+        Secp256r1PublicKey, Secp256r1Signature, SignatureScheme, SigningDigest,
+        SimpleSignature, StructTag, Transaction, TransactionExpiration,
+        TransactionKind, TypeTag, UserSignature, hash::Hasher,
     },
     uniffi::deps::anyhow,
     url::Url,
@@ -307,7 +307,7 @@ pub enum SuiSignTransactionError {
     GetCoinsForGas(SuiSdkError),
 
     #[error(
-        "No coins available for gas payment. The SUI coins owned by {0} (at most 256 can pay for gas) don't cover the gas budget. To pay gas from an address balance, the transaction must be built with a ValidDuring expiration."
+        "No coins available for gas payment. The SUI coins owned by {0} (at most 256 can pay for gas) don't cover the gas budget."
     )]
     NoCoinsAvailableForGas(SuiAddress),
 }
@@ -321,8 +321,8 @@ struct SignedTransaction {
 // The chain rejects gas payments with more coin objects than this.
 const MAX_GAS_OBJECTS: usize = 256;
 
-// Gas paid from an address balance needs no coins but must use a
-// ValidDuring-style expiration for replay protection.
+// Gas paid from an address balance needs no coins; a ValidDuring-style
+// expiration gives it replay protection.
 fn has_valid_during_expiration(tx: &Transaction) -> bool {
     matches!(
         tx.expiration,
@@ -437,13 +437,12 @@ async fn fill_gas(
             .map_err(|e| {
                 SuiSignTransactionError::GetCoinsForGas(sdk_error(e))
             })?;
-        let count = coins_covering(
-            coins.iter().map(|coin| coin.balance()),
-            tx.gas_payment.budget,
-        )
-        .ok_or(SuiSignTransactionError::NoCoinsAvailableForGas(SuiAddress(
-            owner,
-        )))?;
+        let balances =
+            coins.iter().map(|coin| coin.balance()).collect::<Vec<_>>();
+        let count = gas_coin_count(&balances, tx.gas_payment.budget, &tx.kind)
+            .ok_or(SuiSignTransactionError::NoCoinsAvailableForGas(
+                SuiAddress(owner),
+            ))?;
         tx.gas_payment.objects = coins[..count]
             .iter()
             .map(|coin| ObjectReference::try_from(&coin.object_reference()))
@@ -468,6 +467,59 @@ fn coins_covering(
             total >= budget
         })
         .map(|index| index + 1)
+}
+
+// How many of the fetched coins (largest first) to pay gas with. Zero
+// leaves the payment empty so gas comes from the address balance.
+fn gas_coin_count(
+    balances: &[u64],
+    budget: u64,
+    kind: &TransactionKind,
+) -> Option<usize> {
+    let uses_gas_coin = uses_gas_coin(kind);
+    match coins_covering(balances.iter().copied(), budget) {
+        // Commands can spend the gas coin beyond the budget, so merge every
+        // coin into it.
+        Some(_) if uses_gas_coin => Some(balances.len()),
+        Some(count) => Some(count),
+        // Owned inputs give replay protection, so the address balance can
+        // pay without a ValidDuring expiration. It can't back the gas coin.
+        None if !uses_gas_coin && has_owned_input(kind) => Some(0),
+        None => None,
+    }
+}
+
+fn uses_gas_coin(kind: &TransactionKind) -> bool {
+    let TransactionKind::ProgrammableTransaction(ptb) = kind else {
+        return false;
+    };
+    ptb.commands.iter().any(|command| {
+        let args: Vec<&Argument> = match command {
+            Command::MoveCall(call) => call.arguments.iter().collect(),
+            Command::TransferObjects(t) => {
+                t.objects.iter().chain([&t.address]).collect()
+            }
+            Command::SplitCoins(s) => {
+                [&s.coin].into_iter().chain(&s.amounts).collect()
+            }
+            Command::MergeCoins(m) => {
+                [&m.coin].into_iter().chain(&m.coins_to_merge).collect()
+            }
+            Command::MakeMoveVector(v) => v.elements.iter().collect(),
+            Command::Upgrade(u) => vec![&u.ticket],
+            _ => vec![],
+        };
+        args.into_iter().any(|arg| matches!(arg, Argument::Gas))
+    })
+}
+
+// May also match an immutable object, which gives no replay protection;
+// the chain rejects that case.
+fn has_owned_input(kind: &TransactionKind) -> bool {
+    let TransactionKind::ProgrammableTransaction(ptb) = kind else {
+        return false;
+    };
+    ptb.inputs.iter().any(|input| matches!(input, Input::ImmutableOrOwned(_)))
 }
 
 // Coins already used as transaction inputs can't also pay for gas.
@@ -1158,6 +1210,37 @@ mod tests {
         assert_eq!(coins_covering([5, 3, 2], 11), None);
         assert_eq!(coins_covering([], 1), None);
         assert_eq!(coins_covering([u64::MAX, 1], u64::MAX), Some(1));
+    }
+
+    #[test]
+    fn test_gas_coin_count() {
+        let kind_of = |tx: &str| {
+            bcs::from_bytes::<Transaction>(&decode_base64(tx)).unwrap().kind
+        };
+        // A move call on a pure input.
+        let plain = kind_of(VALID_DURING_TX);
+        assert!(!uses_gas_coin(&plain));
+        assert_eq!(gas_coin_count(&[5, 3, 2], 8, &plain), Some(2));
+        assert_eq!(gas_coin_count(&[5, 3, 2], 11, &plain), None);
+
+        let mut owned = plain.clone();
+        let TransactionKind::ProgrammableTransaction(ptb) = &mut owned else {
+            unreachable!()
+        };
+        ptb.inputs.push(Input::ImmutableOrOwned(ObjectReference::new(
+            Address::TWO,
+            1,
+            Digest::ZERO,
+        )));
+        assert_eq!(gas_coin_count(&[5, 3, 2], 8, &owned), Some(2));
+        assert_eq!(gas_coin_count(&[5, 3, 2], 11, &owned), Some(0));
+        assert_eq!(gas_coin_count(&[], 1, &owned), Some(0));
+
+        // Splits and transfers from the gas coin.
+        let split = kind_of(LEGACY_TX);
+        assert!(uses_gas_coin(&split));
+        assert_eq!(gas_coin_count(&[5, 3, 2], 5, &split), Some(3));
+        assert_eq!(gas_coin_count(&[5, 3, 2], 11, &split), None);
     }
 
     #[test]
