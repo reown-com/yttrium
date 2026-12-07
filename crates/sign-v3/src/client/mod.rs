@@ -997,14 +997,9 @@ impl Inner {
     }
 
     /// What a received identity statement is checked against: this
-    /// wallet's trusted keys, the time, and no project (the wallet doesn't
-    /// know the app's).
+    /// wallet's trusted keys and the time.
     pub fn statement_ctx(&self) -> StatementContext<'_> {
-        StatementContext {
-            keys: &self.statement_keys,
-            now_s: self.now_s(),
-            project_id: None,
-        }
+        StatementContext { keys: &self.statement_keys, now_s: self.now_s() }
     }
 
     /// Tells the wallet a signed message's identity statement didn't check

@@ -303,9 +303,6 @@ pub fn app_verification(
             .ok_or(StatementInvalid::Malformed)?;
         let st = md.statement.as_deref().ok_or(StatementInvalid::Missing)?;
         let st = statement::verify_statement(st, &iss, ctx)?;
-        if st.blocked {
-            return Err(StatementInvalid::Blocked);
-        }
         statement::verify_app_jwt(jwt, &st)?;
         Ok(st)
     })();
@@ -408,8 +405,7 @@ mod tests {
     ) -> Result<(AppVerification, Option<StatementInvalid>), AppSignatureMismatch>
     {
         let keys = keys();
-        let ctx =
-            statement::Context { keys: &keys, now_s: NOW, project_id: None };
+        let ctx = statement::Context { keys: &keys, now_s: NOW };
         app_verification(Some(md), plaintext, &ctx)
     }
 
@@ -439,9 +435,9 @@ mod tests {
         );
         assert_eq!(check(&md, RPC).unwrap(), (business_verified(), None));
 
-        // Domain verified: the domain only.
+        // Not Business verified: the domain only.
         let mut c = testing::claims(DOMAIN, NOW);
-        c["tier"] = json!("domain_verified");
+        c["isVerified"] = json!(false);
         c.as_object_mut().unwrap().remove("name");
         c.as_object_mut().unwrap().remove("icon");
         // A business name without Business verified isn't shown.
@@ -521,10 +517,6 @@ mod tests {
             reason(Some(statement("other.example.com", NOW))),
             StatementInvalid::DomainMismatch
         );
-        // Blocked.
-        let mut c = testing::claims(DOMAIN, NOW);
-        c["blocked"] = json!(true);
-        assert_eq!(reason(Some(statement_with(&c))), StatementInvalid::Blocked);
         // The app's JWT signed by a key the statement doesn't list: `sub` is
         // still checked, and passes, but there's no identity.
         let other = testing::sign(
@@ -541,8 +533,7 @@ mod tests {
         let keys = TrustedStatementKeys::from_config(Some(
             &std::collections::HashMap::<String, StatementJwk>::new(),
         ));
-        let ctx =
-            statement::Context { keys: &keys, now_s: NOW, project_id: None };
+        let ctx = statement::Context { keys: &keys, now_s: NOW };
         assert_eq!(
             app_verification(
                 Some(&relay(Some(statement(DOMAIN, NOW)))),
@@ -656,8 +647,7 @@ mod tests {
         let md = json!({ "origin": "https://evil.example", "name": "Bank", "icon": "i", "isVerified": true, "isScam": true, "isSimilarTo": "bank.example", "statement": statement(DOMAIN, NOW) });
         assert_eq!(check(&md, RPC).unwrap(), (default_with_warnings(), None));
         let keys = keys();
-        let ctx =
-            statement::Context { keys: &keys, now_s: NOW, project_id: None };
+        let ctx = statement::Context { keys: &keys, now_s: NOW };
         assert_eq!(
             app_verification(None, RPC, &ctx).unwrap(),
             (AppVerification::default(), None)

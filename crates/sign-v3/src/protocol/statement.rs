@@ -5,16 +5,17 @@
 //! The Relay forwards the statement verbatim as `appMetadata.statement` next
 //! to the app's JWT. A compact JWS, ES384 (ECDSA P-384, SHA-384) or
 //! ML-DSA-44 (FIPS 204, post-quantum), header `typ`
-//! `wc-verify-statement+jwt` and `kid`, with claims `domain`, `projectId`,
-//! `keys` (RFC 7638 thumbprints of the keys the app's organization may sign
-//! with), `jwks` (those keys), `tier`, `name`, `organizationName`, `icon`,
-//! `registrableDomain`, `iconHash`, `isScam`, `isSimilarTo`, `blocked`, `requireSignatures`, `iat`
-//! and `exp` (`iat` + 10 minutes).
+//! `wc-verify-statement+jwt` and `kid`, with claims `domain`, `keys` (RFC
+//! 7638 thumbprints of the keys the app's organization may sign with),
+//! `jwks` (those keys), `isVerified`, `name`, `organizationName`, `icon`,
+//! `registrableDomain`, `iconHash`, `isScam`, `isSimilarTo`,
+//! `requireSignatures`, `iat` and `exp` (`iat` + 10 minutes). WalletConnect
+//! signs no statement for a blocked domain.
 //!
 //! The wallet trusts it when it is signed by a key in its trusted list
 //! ([`TrustedStatementKeys`]), hasn't expired (with [`CLOCK_SKEW_S`] of
-//! slack), is for the domain the app's JWT names (`iss`), and, when the SDK
-//! knows the app's project, for that project. Then the app's JWT itself must
+//! slack), and is for the domain the app's JWT names (`iss`). Then the
+//! app's JWT itself must
 //! verify against one of the statement's keys whose thumbprint it lists.
 
 use {
@@ -236,12 +237,6 @@ pub enum StatementInvalid {
     /// Its `domain` isn't the app JWT's `iss`.
     #[error("statement_domain_mismatch")]
     DomainMismatch,
-    /// Its `projectId` isn't the app's project.
-    #[error("statement_project_mismatch")]
-    ProjectMismatch,
-    /// The domain is blocked.
-    #[error("statement_domain_blocked")]
-    Blocked,
     /// The app's JWT isn't signed by a key the statement lists.
     #[error("statement_app_key_mismatch")]
     AppKeyMismatch,
@@ -257,8 +252,6 @@ impl StatementInvalid {
             Self::BadSignature => "statement_bad_signature",
             Self::Expired => "statement_expired",
             Self::DomainMismatch => "statement_domain_mismatch",
-            Self::ProjectMismatch => "statement_project_mismatch",
-            Self::Blocked => "statement_domain_blocked",
             Self::AppKeyMismatch => "statement_app_key_mismatch",
         }
     }
@@ -271,14 +264,13 @@ pub struct Statement {
     /// `domain`'s registrable domain (eTLD+1), as WalletConnect computed it
     /// from the Public Suffix List. `None` when the statement has none.
     pub registrable_domain: Option<String>,
-    pub project_id: String,
-    pub tier: String,
+    /// Business verified: the statement's `isVerified`.
+    pub is_verified: bool,
     pub name: Option<String>,
     pub organization_name: Option<String>,
     pub icon: Option<String>,
     pub is_scam: bool,
     pub is_similar_to: Option<String>,
-    pub blocked: bool,
     /// The app's keys: `kid` (if any) and key, each listed in `keys`.
     jwks: Vec<(Option<String>, PublicKey)>,
 }
@@ -286,7 +278,7 @@ pub struct Statement {
 impl Statement {
     /// Business verified.
     pub fn is_verified(&self) -> bool {
-        self.tier == "verified"
+        self.is_verified
     }
 }
 
@@ -296,8 +288,6 @@ pub struct Context<'a> {
     pub keys: &'a TrustedStatementKeys,
     /// Unix seconds.
     pub now_s: u64,
-    /// The app's project, when the SDK knows it.
-    pub project_id: Option<&'a str>,
 }
 
 /// RFC 7638 thumbprint of a JWK: base64url SHA-256 of its required members
@@ -383,10 +373,6 @@ pub fn verify_statement(
     if domain != iss {
         return Err(DomainMismatch);
     }
-    let project_id = s("projectId").ok_or(Malformed)?.to_string();
-    if ctx.project_id.is_some_and(|p| !p.eq_ignore_ascii_case(&project_id)) {
-        return Err(ProjectMismatch);
-    }
     let keys: Vec<&str> = claims
         .get("keys")
         .and_then(Value::as_array)
@@ -413,14 +399,15 @@ pub fn verify_statement(
     Ok(Statement {
         domain,
         registrable_domain: opt("registrableDomain")?,
-        project_id,
-        tier: s("tier").ok_or(Malformed)?.to_string(),
+        is_verified: claims
+            .get("isVerified")
+            .and_then(Value::as_bool)
+            .ok_or(Malformed)?,
         name: opt("name")?,
         organization_name: opt("organizationName")?,
         icon: opt("icon")?,
         is_scam: flag("isScam")?,
         is_similar_to: opt("isSimilarTo")?,
-        blocked: flag("blocked")?,
         jwks,
     })
 }
@@ -554,15 +541,13 @@ pub(crate) mod testing {
         json!({
             "domain": domain,
             "registrableDomain": registrable,
-            "projectId": "c0ffee",
             "keys": [jwk_thumbprint(&k)],
             "jwks": [jwk_json(&k, "app-1")],
-            "tier": "verified",
+            "isVerified": true,
             "name": "App",
             "organizationName": "App Inc.",
             "icon": "https://i",
             "isScam": false,
-            "blocked": false,
             "requireSignatures": false,
             "iat": now_s,
             "exp": now_s + 600,
@@ -598,7 +583,7 @@ mod tests {
     const DOMAIN: &str = "app.example.com";
 
     fn ctx(keys: &TrustedStatementKeys) -> Context<'_> {
-        Context { keys, now_s: NOW, project_id: None }
+        Context { keys, now_s: NOW }
     }
 
     fn trusted_keys() -> TrustedStatementKeys {
@@ -613,15 +598,36 @@ mod tests {
         assert_eq!(s.domain, DOMAIN);
         assert_eq!(s.name.as_deref(), Some("App"));
         assert_eq!(s.organization_name.as_deref(), Some("App Inc."));
-        assert!(s.is_verified() && !s.is_scam && !s.blocked);
+        assert!(s.is_verified() && !s.is_scam);
         let jwt = app_jwt(&json!({ "iss": DOMAIN, "sub": "s" }));
         assert_eq!(verify_app_jwt(&jwt, &s), Ok(()));
-        // The project, when known, case-insensitively.
-        let with_project = Context { project_id: Some("C0FFEE"), ..ctx(&keys) };
-        assert!(
-            verify_statement(&statement(DOMAIN, NOW), DOMAIN, &with_project)
-                .is_ok()
-        );
+        // Not Business verified.
+        let mut c = claims(DOMAIN, NOW);
+        c["isVerified"] = json!(false);
+        let s =
+            verify_statement(&statement_with(&c), DOMAIN, &ctx(&keys)).unwrap();
+        assert!(!s.is_verified());
+    }
+
+    #[test]
+    fn is_verified_must_be_a_boolean() {
+        let keys = trusted_keys();
+        for bad in
+            [None, Some(json!("verified")), Some(json!(1)), Some(Value::Null)]
+        {
+            let mut c = claims(DOMAIN, NOW);
+            match bad {
+                None => {
+                    c.as_object_mut().unwrap().remove("isVerified");
+                }
+                Some(v) => c["isVerified"] = v,
+            }
+            assert_eq!(
+                verify_statement(&statement_with(&c), DOMAIN, &ctx(&keys))
+                    .unwrap_err(),
+                StatementInvalid::Malformed
+            );
+        }
     }
 
     #[test]
@@ -686,18 +692,13 @@ mod tests {
     }
 
     #[test]
-    fn another_domain_or_project() {
+    fn another_domain() {
         let keys = trusted_keys();
         let jws = statement(DOMAIN, NOW);
         assert_eq!(
             verify_statement(&jws, "evil.example.com", &ctx(&keys))
                 .unwrap_err(),
             StatementInvalid::DomainMismatch
-        );
-        let other = Context { project_id: Some("beef"), ..ctx(&keys) };
-        assert_eq!(
-            verify_statement(&jws, DOMAIN, &other).unwrap_err(),
-            StatementInvalid::ProjectMismatch
         );
     }
 

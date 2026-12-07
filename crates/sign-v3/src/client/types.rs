@@ -358,8 +358,7 @@ pub enum SignEvent {
     /// statement didn't check out (`reason`: `statement_missing`,
     /// `statement_malformed`, `statement_unknown_key`,
     /// `statement_bad_signature`, `statement_expired`,
-    /// `statement_domain_mismatch`, `statement_project_mismatch`,
-    /// `statement_domain_blocked` or `statement_app_key_mismatch`). It was
+    /// `statement_domain_mismatch` or `statement_app_key_mismatch`). It was
     /// delivered, shown as unverified (with any scam warnings). `domain` is
     /// the App Signature's `iss`.
     AppStatementInvalid {
