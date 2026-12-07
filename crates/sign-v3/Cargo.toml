@@ -40,8 +40,8 @@ chacha20poly1305 = "0.10"
 zeroize = "1.8"
 getrandom = "0.2"
 
-# Verify v4: ES256 checks of the identity statement and the app's JWT
-p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+# Verify v4: ES384 (P-384) checks of the identity statement and the app's JWT
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 
 # Encoding
 serde = { version = "1.0", features = ["derive"] }
@@ -83,3 +83,5 @@ wasm-streams = { version = "0.4", optional = true }
 [dev-dependencies]
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "time", "sync"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["json"] }
+# Verify v4 tests: ES256 (P-256) signatures, which must be rejected
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }

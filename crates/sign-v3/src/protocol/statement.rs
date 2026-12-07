@@ -3,7 +3,7 @@
 //! needn't trust the Relay for the app's identity.
 //!
 //! The Relay forwards the statement verbatim as `appMetadata.statement` next
-//! to the app's JWT. A compact JWS, ES256, header `typ`
+//! to the app's JWT. A compact JWS, ES384 (ECDSA P-384, SHA-384), header `typ`
 //! `wc-verify-statement+jwt` and `kid`, with claims `domain`, `projectId`,
 //! `keys` (RFC 7638 thumbprints of the keys the app's organization may sign
 //! with), `jwks` (those keys), `tier`, `name`, `organizationName`, `icon`,
@@ -21,12 +21,19 @@ use {
         encoding::{b64u, from_b64u},
         ijson,
     },
-    p256::ecdsa::{Signature, VerifyingKey, signature::Verifier as _},
+    p384::ecdsa::{Signature, VerifyingKey, signature::Verifier as _},
     serde::{Deserialize, Serialize},
     serde_json::Value,
     sha2::{Digest, Sha256},
     std::collections::{BTreeMap, HashMap},
 };
+
+/// The JWS `alg` of a statement and of the app's JWT: ECDSA on P-384 with
+/// SHA-384. There is no other; ES256 is rejected.
+pub const ALG: &str = "ES384";
+
+/// The JWK `crv` of a statement key and of an app key.
+pub const CRV: &str = "P-384";
 
 /// The JWS `typ` of a statement.
 pub const STATEMENT_TYP: &str = "wc-verify-statement+jwt";
@@ -34,14 +41,14 @@ pub const STATEMENT_TYP: &str = "wc-verify-statement+jwt";
 /// How long after its `exp` a statement is still accepted, in seconds.
 pub const CLOCK_SKEW_S: u64 = 60;
 
-/// WalletConnect's statement signing keys, by `kid`: `(kid, x, y)` of P-256
+/// WalletConnect's statement signing keys, by `kid`: `(kid, x, y)` of P-384
 /// public keys. Empty until WalletConnect's production signing key exists;
 /// until then every statement is untrusted (the app shows as unverified)
 /// unless the client config's `statement_keys` sets the list, as local
 /// development and tests do.
 pub const BUILT_IN_STATEMENT_KEYS: &[(&str, &str, &str)] = &[];
 
-/// A P-256 public key as a JWK: a trusted statement key in the config.
+/// A P-384 public key as a JWK: a trusted statement key in the config.
 /// Other members (`kid`, `alg`, `use`) are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
@@ -63,14 +70,14 @@ impl TrustedStatementKeys {
             BUILT_IN_STATEMENT_KEYS
                 .iter()
                 .filter_map(|(kid, x, y)| {
-                    Some((kid.to_string(), verifying_key("EC", "P-256", x, y)?))
+                    Some((kid.to_string(), verifying_key("EC", CRV, x, y)?))
                 })
                 .collect(),
         )
     }
 
     /// The config's list when set (it replaces the built-in one), else the
-    /// built-in one. A key that isn't a P-256 point is left out.
+    /// built-in one. A key that isn't a P-384 point is left out.
     pub fn from_config(keys: Option<&HashMap<String, StatementJwk>>) -> Self {
         match keys {
             None => Self::built_in(),
@@ -80,7 +87,7 @@ impl TrustedStatementKeys {
                         let key = verifying_key(&k.kty, &k.crv, &k.x, &k.y);
                         if key.is_none() {
                             log::warn!(
-                                "statement key {kid} isn't a P-256 key: ignored"
+                                "statement key {kid} isn't a P-384 key: ignored"
                             );
                         }
                         Some((kid.clone(), key?))
@@ -183,19 +190,19 @@ pub struct Context<'a> {
     pub project_id: Option<&'a str>,
 }
 
-/// A P-256 public key from JWK members.
+/// A P-384 public key from JWK members.
 pub fn verifying_key(
     kty: &str,
     crv: &str,
     x: &str,
     y: &str,
 ) -> Option<VerifyingKey> {
-    if kty != "EC" || crv != "P-256" {
+    if kty != "EC" || crv != CRV {
         return None;
     }
     let coordinate =
-        |c: &str| -> Option<[u8; 32]> { from_b64u(c).ok()?.try_into().ok() };
-    let point = p256::EncodedPoint::from_affine_coordinates(
+        |c: &str| -> Option<[u8; 48]> { from_b64u(c).ok()?.try_into().ok() };
+    let point = p384::EncodedPoint::from_affine_coordinates(
         &coordinate(x)?.into(),
         &coordinate(y)?.into(),
         false,
@@ -213,7 +220,8 @@ pub fn thumbprint(crv: &str, kty: &str, x: &str, y: &str) -> String {
 }
 
 /// A compact JWS's header, claims and signing input. `None` unless it has
-/// three parts, JSON header and claims (I-JSON) and an ES256 `r‖s`.
+/// three parts, JSON header and claims (I-JSON) and an [`ALG`] `r‖s` (96
+/// bytes). Any other `alg`, ES256 included, is rejected.
 fn split(jws: &str) -> Option<(Value, Value, &str, Signature)> {
     let mut parts = jws.split('.');
     let (Some(h), Some(c), Some(s), None) =
@@ -225,7 +233,7 @@ fn split(jws: &str) -> Option<(Value, Value, &str, Signature)> {
     let claims = ijson::value(&from_b64u(c).ok()?)?;
     let signature = Signature::from_slice(&from_b64u(s).ok()?).ok()?;
     let signing_input = &jws[..h.len() + 1 + c.len()];
-    (header.get("alg")?.as_str()? == "ES256").then_some((
+    (header.get("alg")?.as_str()? == ALG).then_some((
         header,
         claims,
         signing_input,
@@ -336,14 +344,14 @@ pub(crate) mod testing {
 
     use {
         super::*,
-        p256::ecdsa::{SigningKey, signature::Signer as _},
+        p384::ecdsa::{SigningKey, signature::Signer as _},
         serde_json::json,
     };
 
     pub const STATEMENT_KID: &str = "test-statement-1";
 
     pub fn key(seed: u8) -> SigningKey {
-        SigningKey::from_slice(&[seed; 32]).unwrap()
+        SigningKey::from_slice(&[seed; 48]).unwrap()
     }
 
     /// The WalletConnect test statement key.
@@ -360,7 +368,7 @@ pub(crate) mod testing {
         let p = key.verifying_key().to_encoded_point(false);
         StatementJwk {
             kty: "EC".into(),
-            crv: "P-256".into(),
+            crv: CRV.into(),
             x: b64u(p.x().unwrap()),
             y: b64u(p.y().unwrap()),
         }
@@ -410,7 +418,7 @@ pub(crate) mod testing {
     pub fn statement_with(claims: &Value) -> String {
         sign(
             &statement_key(),
-            json!({ "alg": "ES256", "typ": STATEMENT_TYP, "kid": STATEMENT_KID }),
+            json!({ "alg": "ES384", "typ": STATEMENT_TYP, "kid": STATEMENT_KID }),
             claims,
         )
     }
@@ -421,7 +429,7 @@ pub(crate) mod testing {
 
     /// An app JWT by the app key.
     pub fn app_jwt(claims: &Value) -> String {
-        sign(&app_key(), json!({ "alg": "ES256", "kid": "app-1" }), claims)
+        sign(&app_key(), json!({ "alg": "ES384", "kid": "app-1" }), claims)
     }
 }
 
@@ -483,7 +491,7 @@ mod tests {
         // Signed by another key under the trusted kid.
         let forged = sign(
             &key(0x77),
-            json!({ "alg": "ES256", "typ": STATEMENT_TYP, "kid": STATEMENT_KID }),
+            json!({ "alg": "ES384", "typ": STATEMENT_TYP, "kid": STATEMENT_KID }),
             &claims(DOMAIN, NOW),
         );
         let keys = trusted_keys();
@@ -494,7 +502,7 @@ mod tests {
         // Under an unknown kid.
         let unknown = sign(
             &key(0x77),
-            json!({ "alg": "ES256", "typ": STATEMENT_TYP, "kid": "other" }),
+            json!({ "alg": "ES384", "typ": STATEMENT_TYP, "kid": "other" }),
             &claims(DOMAIN, NOW),
         );
         assert_eq!(
@@ -545,7 +553,7 @@ mod tests {
         let s = verify_statement(&statement(DOMAIN, NOW), DOMAIN, &ctx(&keys))
             .unwrap();
         let claims = json!({ "iss": DOMAIN, "sub": "s" });
-        let other = sign(&key(0x33), json!({ "alg": "ES256" }), &claims);
+        let other = sign(&key(0x33), json!({ "alg": "ES384" }), &claims);
         assert_eq!(
             verify_app_jwt(&other, &s),
             Err(StatementInvalid::AppKeyMismatch)
@@ -573,7 +581,7 @@ mod tests {
         // Another typ.
         let jwt = sign(
             &statement_key(),
-            json!({ "alg": "ES256", "typ": "JWT", "kid": STATEMENT_KID }),
+            json!({ "alg": "ES384", "typ": "JWT", "kid": STATEMENT_KID }),
             &claims(DOMAIN, NOW),
         );
         assert_eq!(
@@ -583,19 +591,91 @@ mod tests {
     }
 
     #[test]
-    fn thumbprints_follow_rfc_7638() {
-        // RFC 7638 section 3.1's example is RSA; this is the EC form the
-        // organization service computes, checked against its own vector
-        // (pay-core services/organization, RFC 7515 A.3's key).
+    fn es256_is_rejected() {
+        use p256::ecdsa::{
+            Signature as P256Signature, SigningKey as P256SigningKey,
+            signature::Signer as _,
+        };
+        let keys = trusted_keys();
+        let es256 = |header: Value, claims: &Value| {
+            let input = format!(
+                "{}.{}",
+                b64u(header.to_string().as_bytes()),
+                b64u(claims.to_string().as_bytes())
+            );
+            let k = P256SigningKey::from_slice(&[0x51; 32]).unwrap();
+            let sig: P256Signature = k.sign(input.as_bytes());
+            format!("{input}.{}", b64u(&sig.to_bytes()))
+        };
+        // A statement signed ES256 by a P-256 key.
+        let st = es256(
+            json!({ "alg": "ES256", "typ": STATEMENT_TYP, "kid": STATEMENT_KID }),
+            &claims(DOMAIN, NOW),
+        );
         assert_eq!(
-            thumbprint(
-                "P-256",
-                "EC",
-                "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
-                "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"
-            ),
+            verify_statement(&st, DOMAIN, &ctx(&keys)).unwrap_err(),
+            StatementInvalid::Malformed
+        );
+        // A valid ES384 signature under an `alg` other than ES384.
+        for alg in ["ES256", "ES512", "none"] {
+            let st = sign(
+                &statement_key(),
+                json!({ "alg": alg, "typ": STATEMENT_TYP, "kid": STATEMENT_KID }),
+                &claims(DOMAIN, NOW),
+            );
+            assert_eq!(
+                verify_statement(&st, DOMAIN, &ctx(&keys)).unwrap_err(),
+                StatementInvalid::Malformed
+            );
+        }
+        // The app's JWT signed ES256.
+        let s = verify_statement(&statement(DOMAIN, NOW), DOMAIN, &ctx(&keys))
+            .unwrap();
+        let jwt = es256(
+            json!({ "alg": "ES256", "kid": "app-1" }),
+            &json!({ "iss": DOMAIN, "sub": "s" }),
+        );
+        assert_eq!(
+            verify_app_jwt(&jwt, &s),
+            Err(StatementInvalid::AppKeyMismatch)
+        );
+        // A P-256 statement key in the config is left out.
+        let p256_jwk = StatementJwk { crv: "P-256".into(), ..jwk(&key(0x51)) };
+        let config = HashMap::from([(STATEMENT_KID.to_string(), p256_jwk)]);
+        let only_p256 = TrustedStatementKeys::from_config(Some(&config));
+        assert_eq!(
+            verify_statement(&statement(DOMAIN, NOW), DOMAIN, &ctx(&only_p256))
+                .unwrap_err(),
+            StatementInvalid::UnknownKey
+        );
+        // A P-256 app key in the statement isn't used.
+        let mut c = claims(DOMAIN, NOW);
+        let k = StatementJwk { crv: "P-256".into(), ..jwk(&app_key()) };
+        c["keys"] = json!([thumbprint(&k.crv, &k.kty, &k.x, &k.y)]);
+        c["jwks"] = json!([{ "kty": k.kty, "crv": k.crv, "x": k.x, "y": k.y, "kid": "app-1" }]);
+        let s =
+            verify_statement(&statement_with(&c), DOMAIN, &ctx(&keys)).unwrap();
+        assert_eq!(
+            verify_app_jwt(&app_jwt(&json!({ "iss": DOMAIN, "sub": "s" })), &s),
+            Err(StatementInvalid::AppKeyMismatch)
+        );
+    }
+
+    #[test]
+    fn thumbprints_follow_rfc_7638() {
+        // RFC 7638: base64url SHA-256 of the required members (crv, kty, x,
+        // y) in lexicographic order, compact. The organization service
+        // computes the same for a P-384 key.
+        let k = jwk(&app_key());
+        assert_eq!(k.x.len(), 64);
+        assert_eq!(
+            thumbprint(&k.crv, &k.kty, &k.x, &k.y),
             b64u(&Sha256::digest(
-                br#"{"crv":"P-256","kty":"EC","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}"#
+                format!(
+                    r#"{{"crv":"P-384","kty":"EC","x":"{}","y":"{}"}}"#,
+                    k.x, k.y
+                )
+                .as_bytes()
             ))
         );
     }

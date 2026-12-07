@@ -341,7 +341,7 @@ mod tests {
     fn jwt(claims: Value) -> String {
         format!(
             "{}.{}.{}",
-            b64u(br#"{"alg":"ES256","typ":"JWT"}"#),
+            b64u(br#"{"alg":"ES384","typ":"JWT"}"#),
             b64u(claims.to_string().as_bytes()),
             b64u(b"not checked")
         )
@@ -529,7 +529,7 @@ mod tests {
         // still checked, and passes, but there's no identity.
         let other = testing::sign(
             &testing::key(0x33),
-            json!({ "alg": "ES256" }),
+            json!({ "alg": "ES384" }),
             &json!({ "iss": DOMAIN, "sub": hash_b64u(RPC) }),
         );
         let md = json!({ "appSignature": other, "statement": statement(DOMAIN, NOW), "isScam": true, "isSimilarTo": "bank.example" });
