@@ -42,6 +42,8 @@ getrandom = "0.2"
 
 # Verify v4: ES384 (P-384) checks of the identity statement and the app's JWT
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+# Verify v4: ML-DSA-44 (FIPS 204, post-quantum) checks of the same
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
 
 # Encoding
 serde = { version = "1.0", features = ["derive"] }
