@@ -127,7 +127,7 @@ The `connectionId` is the session's topic from then on.
 
 ### Verify v4 App Signatures
 
-Experimental. The app's backend signs each message it sends as a JWT, the `appSignature`. The Relay verifies it against the keys the app's domain published, and passes on `appMetadata`, its view of the app, with the JWT verbatim as `appMetadata.appSignature`.
+Experimental. The app's backend signs each message it sends as a JWT, the `appSignature`. The Relay verifies it against the keys the app's domain published, and passes on `appMetadata`: with WalletConnect's signed identity statement, only the JWT verbatim as `appSignature` and the statement as `statement`; without one, only the scam warnings `isScam` and `isSimilarTo`, when flagged.
 
 - **The app** sets a callback with `set_app_signer` (Rust and uniffi) or `setAppSigner` (WASM). The client calls it before creating the connection, for the proposal, and before every send, including automatic acknowledgements. It sends the JWT as `appSignature` beside `proposal` or `message`. A send retried from the outbox after its JWT's `exp` (less 10 s) asks the callback again, with the same request, and never resends the expired JWT; if it can't sign, the send is dropped. If the callback fails, the call fails with `app_signature_failed` and nothing is sent; that send's `seq` stays used. Without a callback, nothing is signed.
 - **The callback gets** `{ request, cnx }`: `request` is the plaintext JSON-RPC message as JSON text, sealed or not; `cnx` is the connection it's for, to copy verbatim into the JWT's `cnx` claim.
@@ -146,7 +146,7 @@ Experimental. The app's backend signs each message it sends as a JWT, the `appSi
   - **Display rule:** wallets show the ASCII `domain`, never a Unicode rendering; never truncate `registrableDomain`, and emphasise it within `domain`. Truncate only the labels to its left, if anything.
   - `organizationName` is the business WalletConnect reviewed behind the app, present only with `isVerified` (Business verified): show "`name` · by `organizationName` ✓".
 
-  - Every field comes from the Relay's `appMetadata`, and only once the `sub` check passes. There is no state: the wallet shows whatever is present.
+  - The identity (`domain`, `registrableDomain`, `name`, `icon`, `organizationName`, `isVerified`) comes only from the identity statement, once it, the JWT's signature by one of its `jwks` and the `sub` check pass. Each of the statement's `jwks` must have its RFC 7638 thumbprint as `kid`, else the statement is rejected; the JWT's `kid`, when it names one of them, selects the key. There is no state: the wallet shows whatever is present.
   - An unsigned message gives `{ isVerified: false, isScam }`, keeping only `isScam` and `isSimilarTo`.
 - **A mismatch drops the message.** `sub` doesn't match, or the JWT doesn't decode:
   - **a message:** the wallet never sees it. It gets an `app_signature_mismatch` event, `{ topic, id?, method? }`, and a request is answered with the JSON-RPC error `{ code: -32600, message: "app_signature_mismatch" }`;

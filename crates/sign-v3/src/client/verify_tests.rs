@@ -304,7 +304,7 @@ async fn the_proposal_is_signed_and_the_wallet_checks_it() {
     let claims = decode_claims(app_signature.as_str().unwrap()).unwrap();
     assert_eq!(claims.sub, hash_b64u(&payload));
 
-    // The Relay's plain fields say otherwise: only the statement counts.
+    // An older Relay's plain fields say otherwise: only the statement counts.
     let origin = json!({ "origin": "https://bank.example", "name": "Bank", "statement": statement_for("app.example") });
     *relay.fetch.lock().unwrap() =
         fetched(&create, app_signature.clone(), origin.clone());
@@ -370,7 +370,7 @@ async fn the_proposal_is_signed_and_the_wallet_checks_it() {
         json!({ "connectionId": CONNECTION_ID })
     );
 
-    // Unsigned: only the screening flags, whatever else the Relay sent.
+    // Unsigned: only the screening flags, whatever else an older Relay sent.
     *relay.fetch.lock().unwrap() = fetched(
         &create,
         Value::Null,
@@ -495,7 +495,7 @@ async fn requests_carry_sub_and_the_wallet_checks_it(mode: Mode) {
             "message": body["message"],
             "appMetadata": with_signature(
                 app_signature,
-                json!({ "origin": "https://app.example", "name": "Other", "statement": statement_for("app.example") }),
+                json!({ "statement": statement_for("app.example") }),
             ),
         })
     };
@@ -662,7 +662,7 @@ impl Connected {
         *relay.fetch.lock().unwrap() = fetched(
             &create,
             create.get("appSignature").cloned().unwrap_or(Value::Null),
-            json!({ "origin": "https://app.example" }),
+            json!({}),
         );
         let events = Arc::new(Events::default());
         let wallet = client_with(&relay, events.clone(), tag_check).await;
@@ -717,7 +717,7 @@ impl Connected {
                 "type": "message.received",
                 "connectionId": CONNECTION_ID,
                 "message": sent["message"],
-                "appMetadata": with_signature(&app_signature, json!({ "origin": iss.map(|i| format!("https://{i}")) })),
+                "appMetadata": with_signature(&app_signature, json!({})),
             })])
             .await
             .unwrap();

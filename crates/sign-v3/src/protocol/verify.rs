@@ -7,8 +7,9 @@
 //! signed identity statement as `appMetadata.statement`. The wallet checks
 //! that the JWT is bound to the message it got (`sub`), and takes the app's
 //! identity only from the statement, once the statement and the JWT's
-//! signature check out ([`super::statement`]): never from the Relay's plain
-//! fields, which it then only reads for scam warnings.
+//! signature check out ([`super::statement`]). With a statement, the Relay
+//! sends nothing else; without one, only its scam warnings (`isScam`,
+//! `isSimilarTo`, when flagged), which are all the wallet reads besides.
 //!
 //! What the claims cover:
 //! - `sub`: base64url, no padding, of SHA-256 over the plaintext JSON-RPC
@@ -79,18 +80,19 @@ pub fn is_expired(jwt: &str, now_s: u64) -> bool {
         .is_some_and(|exp| exp <= now_s + EXPIRY_MARGIN_S)
 }
 
-/// What the Relay says about the app, from its registry and screening.
+/// What the Relay says about the app: with a statement, the app's JWT and
+/// the statement only; without, only its scam warnings, when flagged. Any
+/// other field (older Relays sent `origin`, `name`, `icon`,
+/// `organizationName` and `isVerified` too) is ignored: the identity comes
+/// only from the statement.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppMetadata {
     /// The app's JWT, verbatim. Kept out of `AppVerification`: the wallet
     /// only needs what it proves.
     pub app_signature: Option<String>,
-    pub origin: Option<String>,
-    pub name: Option<String>,
-    pub icon: Option<String>,
-    pub organization_name: Option<String>,
-    pub is_verified: Option<bool>,
+    /// Absent unless flagged.
     pub is_scam: Option<bool>,
+    /// Absent unless flagged.
     pub is_similar_to: Option<String>,
     /// WalletConnect's identity statement, verbatim.
     pub statement: Option<String>,
@@ -106,11 +108,6 @@ impl AppMetadata {
         let b = |k: &str| v.get(k).and_then(Value::as_bool);
         Some(Self {
             app_signature: s("appSignature"),
-            origin: s("origin"),
-            name: s("name"),
-            icon: s("icon"),
-            organization_name: s("organizationName"),
-            is_verified: b("isVerified"),
             is_scam: b("isScam"),
             is_similar_to: s("isSimilarTo"),
             statement: s("statement"),
@@ -291,7 +288,7 @@ pub fn app_verification(
         ..Default::default()
     };
     let Some(jwt) = md.app_signature.as_deref() else {
-        // Unsigned: no identity. An origin, name or icon here is ignored.
+        // Unsigned: no identity, only the warnings.
         return Ok((screening, None));
     };
     if !is_bound(jwt, plaintext) {
@@ -427,8 +424,28 @@ mod tests {
     }
 
     #[test]
+    fn app_metadata_with_only_the_signature_and_statement() {
+        // What the Relay sends now: no plain identity fields.
+        let md =
+            signed(&good_sig(), json!({ "statement": statement(DOMAIN, NOW) }));
+        let parsed = AppMetadata::from_value(&md).unwrap();
+        assert_eq!(
+            parsed,
+            AppMetadata {
+                app_signature: Some(good_sig()),
+                statement: Some(statement(DOMAIN, NOW)),
+                ..Default::default()
+            }
+        );
+        assert_eq!(check(&md, RPC).unwrap(), (business_verified(), None));
+        // Unsigned and flagged: only the warnings.
+        let md = json!({ "isScam": true, "isSimilarTo": "bank.example" });
+        assert_eq!(check(&md, RPC).unwrap(), (default_with_warnings(), None));
+    }
+
+    #[test]
     fn the_identity_comes_from_the_statement_only() {
-        // The Relay's plain fields say something else: ignored.
+        // An older Relay's plain fields say something else: ignored.
         let md = signed(
             &good_sig(),
             json!({ "origin": "https://bank.example", "name": "Bank", "isVerified": false, "statement": statement(DOMAIN, NOW) }),

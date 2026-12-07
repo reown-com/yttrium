@@ -5,18 +5,19 @@
 //! The Relay forwards the statement verbatim as `appMetadata.statement` next
 //! to the app's JWT. A compact JWS, ES384 (ECDSA P-384, SHA-384) or
 //! ML-DSA-44 (FIPS 204, post-quantum), header `typ`
-//! `wc-verify-statement+jwt` and `kid`, with claims `domain`, `keys` (RFC
-//! 7638 thumbprints of the keys the app's organization may sign with),
-//! `jwks` (those keys), `isVerified`, `name`, `organizationName`, `icon`,
+//! `wc-verify-statement+jwt` and `kid`, with claims `domain`, `jwks` (the
+//! keys the app's organization may sign with, each with `kid` its RFC 7638
+//! thumbprint), `isVerified`, `name`, `organizationName`, `icon`,
 //! `registrableDomain`, `iconHash`, `isScam`, `isSimilarTo`,
 //! `requireSignatures`, `iat` and `exp` (`iat` + 10 minutes). WalletConnect
 //! signs no statement for a blocked domain.
 //!
 //! The wallet trusts it when it is signed by a key in its trusted list
 //! ([`TrustedStatementKeys`]), hasn't expired (with [`CLOCK_SKEW_S`] of
-//! slack), and is for the domain the app's JWT names (`iss`). Then the
-//! app's JWT itself must
-//! verify against one of the statement's keys whose thumbprint it lists.
+//! slack), is for the domain the app's JWT names (`iss`), and each of its
+//! `jwks` has its thumbprint as `kid`. Then the app's JWT itself must verify
+//! against one of the statement's keys: the one its `kid` names, when it
+//! names one by thumbprint, else any of the JWT's `alg`.
 
 use {
     super::{
@@ -221,8 +222,8 @@ pub enum StatementInvalid {
     /// Signed, but the Relay sent no statement.
     #[error("statement_missing")]
     Missing,
-    /// Not a compact JWS, wrong `alg` or `typ`, or a claim missing or
-    /// mistyped.
+    /// Not a compact JWS, wrong `alg` or `typ`, a claim missing or
+    /// mistyped, or a JWK in `jwks` whose `kid` isn't its thumbprint.
     #[error("statement_malformed")]
     Malformed,
     /// Its `kid` isn't a trusted statement key.
@@ -271,8 +272,8 @@ pub struct Statement {
     pub icon: Option<String>,
     pub is_scam: bool,
     pub is_similar_to: Option<String>,
-    /// The app's keys: `kid` (if any) and key, each listed in `keys`.
-    jwks: Vec<(Option<String>, PublicKey)>,
+    /// The app's keys, by RFC 7638 thumbprint (each JWK's `kid`).
+    jwks: Vec<(String, PublicKey)>,
 }
 
 impl Statement {
@@ -373,27 +374,23 @@ pub fn verify_statement(
     if domain != iss {
         return Err(DomainMismatch);
     }
-    let keys: Vec<&str> = claims
-        .get("keys")
-        .and_then(Value::as_array)
-        .ok_or(Malformed)?
-        .iter()
-        .map(|k| k.as_str().ok_or(Malformed))
-        .collect::<Result<_, _>>()?;
     let mut jwks = Vec::new();
     for jwk in claims.get("jwks").and_then(Value::as_array).ok_or(Malformed)? {
         if !jwk.is_object() {
             return Err(Malformed);
         }
         let m = |k: &str| jwk.get(k).and_then(Value::as_str);
-        // Only a key whose thumbprint the statement lists.
-        if !thumbprint(m).is_some_and(|t| keys.contains(&t.as_str())) {
+        // A key of a type with no thumbprint here can't be used anyway.
+        let Some(thumbprint) = thumbprint(m) else {
             continue;
+        };
+        // Every key's `kid` is its thumbprint, recomputed, never trusted:
+        // otherwise the whole statement is rejected.
+        if m("kid") != Some(thumbprint.as_str()) {
+            return Err(Malformed);
         }
         if let Some(key) = PublicKey::from_jwk(m) {
-            let kid =
-                jwk.get("kid").and_then(Value::as_str).map(str::to_string);
-            jwks.push((kid, key));
+            jwks.push((thumbprint, key));
         }
     }
     Ok(Statement {
@@ -412,8 +409,10 @@ pub fn verify_statement(
     })
 }
 
-/// Checks that the app's JWT is signed by one of the statement's keys (the
-/// one its `kid` names, if it names one).
+/// Checks that the app's JWT is signed by one of the statement's keys: the
+/// one its `kid` names by thumbprint, if it names one; else (no `kid`, or
+/// the app's own `kid` for the key) any of them, as every key the statement
+/// lists is equally the organization's.
 pub fn verify_app_jwt(
     jwt: &str,
     statement: &Statement,
@@ -421,13 +420,11 @@ pub fn verify_app_jwt(
     let (header, _, signing_input, alg, signature) =
         split(jwt).ok_or(StatementInvalid::AppKeyMismatch)?;
     let kid = header.get("kid").and_then(Value::as_str);
+    let named = kid.filter(|kid| statement.jwks.iter().any(|(t, _)| t == kid));
     let signed = statement
         .jwks
         .iter()
-        .filter(|(k, _)| match (kid, k) {
-            (Some(kid), Some(k)) => kid == k,
-            _ => true,
-        })
+        .filter(|(t, _)| named.is_none_or(|kid| kid == t))
         .any(|(_, key)| key.verify(alg, signing_input.as_bytes(), &signature));
     signed.then_some(()).ok_or(StatementInvalid::AppKeyMismatch)
 }
@@ -491,14 +488,24 @@ pub(crate) mod testing {
     }
 
     /// The JWK as JSON, with a `kid`.
-    pub fn jwk_json(k: &StatementJwk, kid: &str) -> Value {
+    pub fn jwk_json_kid(k: &StatementJwk, kid: &str) -> Value {
         let mut v = serde_json::to_value(k).unwrap();
         v["kid"] = json!(kid);
         v
     }
 
+    /// The JWK as a statement lists it: `kid` its thumbprint.
+    pub fn jwk_json(k: &StatementJwk) -> Value {
+        jwk_json_kid(k, &jwk_thumbprint(k))
+    }
+
     pub fn jwk_thumbprint(k: &StatementJwk) -> String {
         thumbprint(|m| k.member(m)).unwrap()
+    }
+
+    /// The app key's thumbprint: its `kid` in statements and app JWTs.
+    pub fn app_kid() -> String {
+        jwk_thumbprint(&jwk(&app_key()))
     }
 
     /// The config's trusted list: the test statement key.
@@ -541,8 +548,7 @@ pub(crate) mod testing {
         json!({
             "domain": domain,
             "registrableDomain": registrable,
-            "keys": [jwk_thumbprint(&k)],
-            "jwks": [jwk_json(&k, "app-1")],
+            "jwks": [jwk_json(&k)],
             "isVerified": true,
             "name": "App",
             "organizationName": "App Inc.",
@@ -568,7 +574,7 @@ pub(crate) mod testing {
 
     /// An app JWT by the app key.
     pub fn app_jwt(claims: &Value) -> String {
-        sign(&app_key(), json!({ "alg": "ES384", "kid": "app-1" }), claims)
+        sign(&app_key(), json!({ "alg": "ES384", "kid": app_kid() }), claims)
     }
 }
 
@@ -713,13 +719,72 @@ mod tests {
             verify_app_jwt(&other, &s),
             Err(StatementInvalid::AppKeyMismatch)
         );
-        // A JWK in `jwks` whose thumbprint `keys` doesn't list isn't used.
-        let mut c = testing::claims(DOMAIN, NOW);
+    }
+
+    #[test]
+    fn a_jwk_whose_kid_is_not_its_thumbprint_rejects_the_statement() {
+        let keys = trusted_keys();
+        let k = jwk(&app_key());
+        let other = jwk(&key(0x33));
+        for bad in [
+            // A made-up kid.
+            jwk_json_kid(&k, "app-1"),
+            // Another key's thumbprint.
+            jwk_json_kid(&k, &jwk_thumbprint(&other)),
+            // No kid.
+            serde_json::to_value(&k).unwrap(),
+        ] {
+            let mut c = claims(DOMAIN, NOW);
+            // Next to a good one: the whole statement is rejected.
+            c["jwks"] = json!([jwk_json(&other), bad]);
+            assert_eq!(
+                verify_statement(&statement_with(&c), DOMAIN, &ctx(&keys))
+                    .unwrap_err(),
+                StatementInvalid::Malformed
+            );
+        }
+        // An AKP key's thumbprint covers its `alg` too.
+        let pq = mldsa_jwk(&mldsa_key(0xa2));
+        let mut c = claims(DOMAIN, NOW);
+        c["jwks"] = json!([jwk_json_kid(&pq, &jwk_thumbprint(&k))]);
+        assert_eq!(
+            verify_statement(&statement_with(&c), DOMAIN, &ctx(&keys))
+                .unwrap_err(),
+            StatementInvalid::Malformed
+        );
+        // A `keys` claim, as older statements had, is ignored.
+        let mut c = claims(DOMAIN, NOW);
         c["keys"] = json!(["not-its-thumbprint"]);
         let s =
             verify_statement(&statement_with(&c), DOMAIN, &ctx(&keys)).unwrap();
+        let jwt = app_jwt(&json!({ "iss": DOMAIN, "sub": "s" }));
+        assert_eq!(verify_app_jwt(&jwt, &s), Ok(()));
+    }
+
+    #[test]
+    fn the_app_jwt_kid_selects_by_thumbprint() {
+        let keys = trusted_keys();
+        let (a, b) = (jwk(&app_key()), jwk(&key(0x33)));
+        let mut c = claims(DOMAIN, NOW);
+        c["jwks"] = json!([jwk_json(&b), jwk_json(&a)]);
+        let s =
+            verify_statement(&statement_with(&c), DOMAIN, &ctx(&keys)).unwrap();
+        let claims = json!({ "iss": DOMAIN, "sub": "s" });
+        let by_app = |kid: Option<String>| {
+            let header = match kid {
+                Some(kid) => json!({ "alg": "ES384", "kid": kid }),
+                None => json!({ "alg": "ES384" }),
+            };
+            verify_app_jwt(&sign(&app_key(), header, &claims), &s)
+        };
+        // Its own thumbprint, none, or a kid naming no listed key (the app's
+        // own published kid): accepted.
+        assert_eq!(by_app(Some(jwk_thumbprint(&a))), Ok(()));
+        assert_eq!(by_app(None), Ok(()));
+        assert_eq!(by_app(Some("app-1".into())), Ok(()));
+        // The other listed key's thumbprint: only that key is tried.
         assert_eq!(
-            verify_app_jwt(&app_jwt(&claims), &s),
+            by_app(Some(jwk_thumbprint(&b))),
             Err(StatementInvalid::AppKeyMismatch)
         );
     }
@@ -807,8 +872,7 @@ mod tests {
         // A P-256 app key in the statement isn't used.
         let mut c = claims(DOMAIN, NOW);
         let k = StatementJwk { crv: Some("P-256".into()), ..jwk(&app_key()) };
-        c["keys"] = json!([jwk_thumbprint(&k)]);
-        c["jwks"] = json!([jwk_json(&k, "app-1")]);
+        c["jwks"] = json!([jwk_json(&k)]);
         let s =
             verify_statement(&statement_with(&c), DOMAIN, &ctx(&keys)).unwrap();
         assert_eq!(
@@ -879,8 +943,7 @@ mod tests {
         // As the app's JWT, with the fixture key in a statement.
         let keys = trusted_keys();
         let mut c = claims(DOMAIN, NOW);
-        c["keys"] = json!([jwk_thumbprint(&jwk)]);
-        c["jwks"] = json!([serde_json::to_value(&jwk).unwrap()]);
+        c["jwks"] = json!([jwk_json(&jwk)]);
         let s =
             verify_statement(&statement_with(&c), DOMAIN, &ctx(&keys)).unwrap();
         assert_eq!(verify_app_jwt(&jws, &s), Ok(()));
@@ -908,8 +971,7 @@ mod tests {
         let app_pq = mldsa_key(0xa2);
         let mut c = claims(DOMAIN, NOW);
         let (ec, pq) = (jwk(&app_key()), mldsa_jwk(&app_pq));
-        c["keys"] = json!([jwk_thumbprint(&ec), jwk_thumbprint(&pq)]);
-        c["jwks"] = json!([jwk_json(&ec, "app-1"), jwk_json(&pq, "app-pq")]);
+        c["jwks"] = json!([jwk_json(&ec), jwk_json(&pq)]);
         let st = sign_mldsa(
             &st_key,
             json!({ "alg": ML_DSA_44, "typ": STATEMENT_TYP, "kid": "pq-1" }),
@@ -921,7 +983,7 @@ mod tests {
         assert_eq!(verify_app_jwt(&app_jwt(&claims), &s), Ok(()));
         let pq_jwt = sign_mldsa(
             &app_pq,
-            json!({ "alg": ML_DSA_44, "kid": "app-pq" }),
+            json!({ "alg": ML_DSA_44, "kid": jwk_thumbprint(&pq) }),
             &claims,
         );
         assert_eq!(verify_app_jwt(&pq_jwt, &s), Ok(()));
@@ -932,7 +994,7 @@ mod tests {
         // The ML-DSA JWT naming the EC key's kid.
         let wrong_kid = sign_mldsa(
             &app_pq,
-            json!({ "alg": ML_DSA_44, "kid": "app-1" }),
+            json!({ "alg": ML_DSA_44, "kid": jwk_thumbprint(&ec) }),
             &claims,
         );
         assert_eq!(
