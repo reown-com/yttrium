@@ -538,7 +538,10 @@ mod tests {
         // still checked, and passes, but there's no identity.
         let other = testing::sign(
             &testing::key(0x33),
-            json!({ "alg": "ES384" }),
+            json!({
+                "alg": "ES384",
+                "kid": testing::jwk_thumbprint(&testing::jwk(&testing::key(0x33))),
+            }),
             &json!({ "iss": DOMAIN, "sub": hash_b64u(RPC) }),
         );
         let md = json!({ "appSignature": other, "statement": statement(DOMAIN, NOW), "isScam": true, "isSimilarTo": "bank.example" });

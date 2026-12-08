@@ -16,8 +16,8 @@
 //! ([`TrustedStatementKeys`]), hasn't expired (with [`CLOCK_SKEW_S`] of
 //! slack), is for the domain the app's JWT names (`iss`), and each of its
 //! `jwks` has its thumbprint as `kid`. Then the app's JWT itself must verify
-//! against one of the statement's keys: the one its `kid` names, when it
-//! names one by thumbprint, else any of the JWT's `alg`.
+//! against the statement's key its `kid` names by thumbprint: a JWT without
+//! `kid`, or whose `kid` is no listed key's thumbprint, is rejected.
 
 use {
     super::{
@@ -238,7 +238,8 @@ pub enum StatementInvalid {
     /// Its `domain` isn't the app JWT's `iss`.
     #[error("statement_domain_mismatch")]
     DomainMismatch,
-    /// The app's JWT isn't signed by a key the statement lists.
+    /// The app's JWT isn't signed by the key the statement lists under the
+    /// thumbprint its `kid` names, or has no `kid`.
     #[error("statement_app_key_mismatch")]
     AppKeyMismatch,
 }
@@ -409,23 +410,24 @@ pub fn verify_statement(
     })
 }
 
-/// Checks that the app's JWT is signed by one of the statement's keys: the
-/// one its `kid` names by thumbprint, if it names one; else (no `kid`, or
-/// the app's own `kid` for the key) any of them, as every key the statement
-/// lists is equally the organization's.
+/// Checks that the app's JWT is signed by the statement's key its `kid`
+/// names: `kid` must be the RFC 7638 thumbprint of a listed key, and only
+/// that key is tried. No `kid`, or one naming no listed key by thumbprint
+/// (the app's own name for the key included), is rejected.
 pub fn verify_app_jwt(
     jwt: &str,
     statement: &Statement,
 ) -> Result<(), StatementInvalid> {
     let (header, _, signing_input, alg, signature) =
         split(jwt).ok_or(StatementInvalid::AppKeyMismatch)?;
-    let kid = header.get("kid").and_then(Value::as_str);
-    let named = kid.filter(|kid| statement.jwks.iter().any(|(t, _)| t == kid));
-    let signed = statement
-        .jwks
-        .iter()
-        .filter(|(t, _)| named.is_none_or(|kid| kid == t))
-        .any(|(_, key)| key.verify(alg, signing_input.as_bytes(), &signature));
+    let kid = header
+        .get("kid")
+        .and_then(Value::as_str)
+        .ok_or(StatementInvalid::AppKeyMismatch)?;
+    let signed =
+        statement.jwks.iter().filter(|(t, _)| t == kid).any(|(_, key)| {
+            key.verify(alg, signing_input.as_bytes(), &signature)
+        });
     signed.then_some(()).ok_or(StatementInvalid::AppKeyMismatch)
 }
 
@@ -582,6 +584,7 @@ pub(crate) mod testing {
 mod tests {
     use {
         super::{testing::*, *},
+        p384::ecdsa::SigningKey,
         serde_json::json,
     };
 
@@ -714,7 +717,12 @@ mod tests {
         let s = verify_statement(&statement(DOMAIN, NOW), DOMAIN, &ctx(&keys))
             .unwrap();
         let claims = json!({ "iss": DOMAIN, "sub": "s" });
-        let other = sign(&key(0x33), json!({ "alg": "ES384" }), &claims);
+        let k = key(0x33);
+        let other = sign(
+            &k,
+            json!({ "alg": "ES384", "kid": jwk_thumbprint(&jwk(&k)) }),
+            &claims,
+        );
         assert_eq!(
             verify_app_jwt(&other, &s),
             Err(StatementInvalid::AppKeyMismatch)
@@ -762,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn the_app_jwt_kid_selects_by_thumbprint() {
+    fn the_app_jwt_kid_must_be_a_listed_thumbprint() {
         let keys = trusted_keys();
         let (a, b) = (jwk(&app_key()), jwk(&key(0x33)));
         let mut c = claims(DOMAIN, NOW);
@@ -770,22 +778,26 @@ mod tests {
         let s =
             verify_statement(&statement_with(&c), DOMAIN, &ctx(&keys)).unwrap();
         let claims = json!({ "iss": DOMAIN, "sub": "s" });
-        let by_app = |kid: Option<String>| {
+        let by = |key: &SigningKey, kid: Option<String>| {
             let header = match kid {
                 Some(kid) => json!({ "alg": "ES384", "kid": kid }),
                 None => json!({ "alg": "ES384" }),
             };
-            verify_app_jwt(&sign(&app_key(), header, &claims), &s)
+            verify_app_jwt(&sign(key, header, &claims), &s)
         };
-        // Its own thumbprint, none, or a kid naming no listed key (the app's
-        // own published kid): accepted.
-        assert_eq!(by_app(Some(jwk_thumbprint(&a))), Ok(()));
-        assert_eq!(by_app(None), Ok(()));
-        assert_eq!(by_app(Some("app-1".into())), Ok(()));
+        let mismatch = Err(StatementInvalid::AppKeyMismatch);
+        // Its own thumbprint: accepted.
+        assert_eq!(by(&app_key(), Some(jwk_thumbprint(&a))), Ok(()));
+        // No kid, or the app's own kid for a listed key: rejected.
+        assert_eq!(by(&app_key(), None), mismatch);
+        assert_eq!(by(&app_key(), Some("app-1".into())), mismatch);
         // The other listed key's thumbprint: only that key is tried.
+        assert_eq!(by(&app_key(), Some(jwk_thumbprint(&b))), mismatch);
+        // The thumbprint of a key the statement doesn't list, signed by it.
+        let unlisted = key(0x44);
         assert_eq!(
-            by_app(Some(jwk_thumbprint(&b))),
-            Err(StatementInvalid::AppKeyMismatch)
+            by(&unlisted, Some(jwk_thumbprint(&jwk(&unlisted)))),
+            mismatch
         );
     }
 
@@ -987,10 +999,22 @@ mod tests {
             &claims,
         );
         assert_eq!(verify_app_jwt(&pq_jwt, &s), Ok(()));
-        // Without a kid, any listed key of the right alg.
+        // Without a kid, or under a kid of the app's own: rejected.
         let pq_no_kid =
             sign_mldsa(&app_pq, json!({ "alg": ML_DSA_44 }), &claims);
-        assert_eq!(verify_app_jwt(&pq_no_kid, &s), Ok(()));
+        assert_eq!(
+            verify_app_jwt(&pq_no_kid, &s),
+            Err(StatementInvalid::AppKeyMismatch)
+        );
+        let pq_own_kid = sign_mldsa(
+            &app_pq,
+            json!({ "alg": ML_DSA_44, "kid": "pq-app-1" }),
+            &claims,
+        );
+        assert_eq!(
+            verify_app_jwt(&pq_own_kid, &s),
+            Err(StatementInvalid::AppKeyMismatch)
+        );
         // The ML-DSA JWT naming the EC key's kid.
         let wrong_kid = sign_mldsa(
             &app_pq,
