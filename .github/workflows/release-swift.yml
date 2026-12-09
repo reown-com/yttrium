@@ -88,32 +88,18 @@ jobs:
           chmod +x scripts/update-package-swift-core.sh
           ./scripts/update-package-swift-core.sh "$VERSION" "${{ steps.checksum.outputs.checksum }}"
 
-      # 9. Update Podspec with Version and Download URL
-      - name: Update Podspec with Version and Download URL
-        run: |
-          # Replace the version line in Podspec
-          sed -i '' "s/^  s\.version *= *.*/  s.version      = '${VERSION}'/g" YttriumWrapper.podspec
-
-          # Construct the download URL
-          DOWNLOAD_URL="https://github.com/reown-com/yttrium/releases/download/${VERSION}/libyttrium.xcframework.zip"
-
-          # Replace all libuniffi_yttrium references with libyttrium
-          sed -i '' "s|libuniffi_yttrium|libyttrium|g" YttriumWrapper.podspec
-          # Update the download URL to the correct version
-          sed -i '' "s|https://github.com/reown-com/yttrium/releases/download/[^']*|${DOWNLOAD_URL}|g" YttriumWrapper.podspec
-
-      # 10. Create a Pull Request with Core updates
+      # 9. Create a Pull Request with Core updates
       - name: Create Pull Request for Core Release
         id: create_pr
         uses: peter-evans/create-pull-request@v8
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          commit-message: "chore: update Package.swift and podspec for version ${{ env.VERSION }}"
+          commit-message: "chore: update Package.swift for version ${{ env.VERSION }}"
           title: "chore: release Swift Core ${{ env.VERSION }}"
           body: |
             ## Summary
             - Release Yttrium (Core) version `${{ env.VERSION }}`
-            - Generated XCFramework artifacts and updated Swift Package & Podspec metadata
+            - Generated XCFramework artifacts and updated Swift Package metadata
 
             ## Automation
             - This pull request was created by the `release-swift` workflow
@@ -125,7 +111,6 @@ jobs:
           add-paths: |
             Package.swift
             platforms/swift/Sources/Yttrium
-            YttriumWrapper.podspec
           delete-branch: true
 
       - name: Upload Release Artifacts

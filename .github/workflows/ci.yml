@@ -140,14 +140,20 @@ jobs:
 
   build_swift_and_test:
     name: Swift Package - Xcode ${{ matrix.xcode }}
-    runs-on: macos-14-xlarge
+    runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
         config:
           - debug
         xcode:
-          - "15.4"  # Swift 5.10 - backwards compatibility
-          - "16.2"  # Swift 6.x - new version support
+          - "16.4"  # Same Xcode as the Swift release workflows
+          - "26.6"  # Current Xcode
+        include:
+          - xcode: "16.4"
+            runner: macos-15-xlarge
+          - xcode: "26.6"
+            runner: macos-26-xlarge
     steps:
       - uses: actions/checkout@v6
         with:
@@ -171,6 +177,10 @@ jobs:
       # Test that it compiles
       - name: Build ${{ matrix.config }}
         run: make CONFIG=${{ matrix.config }} build-swift-apple-platforms
+
+      # YttriumUtils is not in the published Package.swift; compile it from the local manifest
+      - name: Build YttriumUtils ${{ matrix.config }}
+        run: make CONFIG=${{ matrix.config }} build-swift-utils-apple-platforms
 
   build-kotlin-variant:
     runs-on: [self-hosted, aws-ecs-16cpu-64mem-40disk-60m]
