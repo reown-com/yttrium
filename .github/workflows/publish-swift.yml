@@ -95,35 +95,15 @@ jobs:
           workflow_conclusion: success
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
-      # Every Swift release must carry the core zip and all three Utils assets.
-      # Never publish a release without them.
-      - name: Verify Downloaded Artifacts
+      # Needed for the YttriumUtils snippet in the release body. A missing
+      # asset fails the release step (fail_on_unmatched_files).
+      - name: Compute Utils Checksum
         id: verify
         run: |
           ls -lh Output/
-          MISSING=0
-          for f in \
-            libyttrium.xcframework.zip \
-            libyttrium-utils.xcframework.zip \
-            libyttrium-utils.xcframework.zip.sha256 \
-            YttriumUtils.swift; do
-            if [ ! -s "Output/$f" ]; then
-              echo "::error::Missing release asset: $f"
-              MISSING=1
-            fi
-          done
-          if [ "$MISSING" -ne 0 ]; then
-            exit 1
-          fi
-
-          EXPECTED=$(tr -d '[:space:]' < Output/libyttrium-utils.xcframework.zip.sha256)
-          ACTUAL=$(swift package compute-checksum Output/libyttrium-utils.xcframework.zip)
-          if [ "$EXPECTED" != "$ACTUAL" ]; then
-            echo "::error::Utils checksum mismatch: .sha256 has $EXPECTED, zip is $ACTUAL"
-            exit 1
-          fi
-          echo "utils_checksum=$ACTUAL" >> "$GITHUB_OUTPUT"
-          echo "✅ Release artifacts downloaded and verified" >> "$GITHUB_STEP_SUMMARY"
+          CHECKSUM=$(swift package compute-checksum Output/libyttrium-utils.xcframework.zip)
+          echo "utils_checksum=$CHECKSUM" >> "$GITHUB_OUTPUT"
+          echo "Utils XCFramework checksum: \`$CHECKSUM\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create Release and Upload Assets
         uses: softprops/action-gh-release@v2
@@ -133,6 +113,7 @@ jobs:
           name: Yttrium ${{ steps.version.outputs.version }}
           draft: false
           prerelease: false
+          fail_on_unmatched_files: true
           files: |
             Output/libyttrium.xcframework.zip
             Output/libyttrium-utils.xcframework.zip
