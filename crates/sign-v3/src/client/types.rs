@@ -4,7 +4,7 @@ use {
         types::{
             DappIntent, DappMetadata, Metadata, Mode, PeerRequirement, Role,
         },
-        verify::AppVerification,
+        verify::AppMetadata,
     },
     serde::{Deserialize, Serialize},
     std::collections::HashMap,
@@ -209,9 +209,9 @@ pub struct Session {
     /// Wallet side: the app's metadata, without its self-asserted identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dapp_metadata: Option<DappMetadata>,
-    /// Wallet side: the proposal's App Verification.
+    /// Wallet side: the proposal's `app_metadata`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verification: Option<AppVerification>,
+    pub app_metadata: Option<AppMetadata>,
     pub dapp_mode: Mode,
     pub wallet_mode: Mode,
     pub expiry: u64,
@@ -227,7 +227,7 @@ pub struct SessionProposal {
     pub proposal_id: i64,
     pub params: ProposalParams,
     /// The app's metadata without its self-asserted identity: who the app
-    /// is comes from `verification` only.
+    /// is comes from `app_metadata` only.
     pub metadata: DappMetadata,
     pub intent: DappIntent,
     pub versions: Vec<u32>,
@@ -236,7 +236,7 @@ pub struct SessionProposal {
     pub expires_at: u64,
     /// Verify v4: what the Relay vouches for about the app.
     #[serde(default)]
-    pub verification: AppVerification,
+    pub app_metadata: AppMetadata,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,7 +284,7 @@ pub enum SignEvent {
         chain_id: String,
         request: RpcRequest,
         /// Verify v4: what the Relay vouches for about the requesting app.
-        verification: AppVerification,
+        app_metadata: AppMetadata,
     },
     /// A response with no pending call, e.g. after a restart, with the stored request it answers.
     SessionResponse {
@@ -460,7 +460,7 @@ mod json_shape_tests {
                 method: "personal_sign".into(),
                 params: r#"["0xdead","0xabc"]"#.into(),
             },
-            verification: AppVerification {
+            app_metadata: AppMetadata {
                 domain: Some("app.example".into()),
                 ..Default::default()
             },
@@ -473,7 +473,7 @@ mod json_shape_tests {
                 "topic": "c_1",
                 "chainId": "eip155:1",
                 "request": { "method": "personal_sign", "params": ["0xdead", "0xabc"] },
-                "verification": { "domain": "app.example", "isVerified": false, "isScam": false }
+                "appMetadata": { "domain": "app.example", "isVerified": false, "isScam": false }
             })
         );
         let r = SignEvent::SessionResponse {

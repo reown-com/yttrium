@@ -48,9 +48,8 @@ use {
             },
             uri::{build_uri, is_connection_id, parse_uri},
             verify::{
-                APP_SIGNATURE_MISMATCH_CODE, PinnedDomainError,
-                app_verification, check_pinned_domain, is_expired,
-                signed_domain,
+                APP_SIGNATURE_MISMATCH_CODE, PinnedDomainError, app_metadata,
+                check_pinned_domain, is_expired, signed_domain,
             },
         },
         rt::{self, BoxFut},
@@ -499,16 +498,16 @@ impl SignClient {
                 return Err(err("invalid_request", "proposal method"));
             }
             // A proposal is never sealed: its payload is the plaintext.
-            let verification = app_verification(
+            let app_metadata = app_metadata(
                 fetched.get("appMetadata"),
                 &m.payload_bytes,
                 &i.statement_ctx(),
             );
-            Ok((versions, intent, dapp_pub_s, rpc, verification))
+            Ok((versions, intent, dapp_pub_s, rpc, app_metadata))
         })()?;
-        let (dapp_versions, dapp_intent, dapp_pub, rpc, verification) = checked;
+        let (dapp_versions, dapp_intent, dapp_pub, rpc, app_metadata) = checked;
         let app_domain = signed_domain(fetched.get("appMetadata"));
-        let Ok((verification, statement_invalid)) = verification else {
+        let Ok((app_metadata, statement_invalid)) = app_metadata else {
             // The App Signature is for another proposal: drop it, and tell the
             // app with a rejection. v3 rejections carry no reason for this.
             let rejection =
@@ -574,7 +573,7 @@ impl SignClient {
                 .map_err(|e| err("invalid_request", e.0))?,
             params: params.clone(),
             metadata: metadata.clone(),
-            verification: verification.clone(),
+            app_metadata: app_metadata.clone(),
             app_domain,
             expires_at: u.expiry_timestamp,
             pending: None,
@@ -616,7 +615,7 @@ impl SignClient {
             version,
             sealable: rec.sealable,
             expires_at: rec.expires_at,
-            verification,
+            app_metadata,
         };
         i.emit(SignEvent::SessionProposal { proposal: proposal.clone() });
         Ok(proposal)
@@ -742,7 +741,7 @@ impl SignClient {
                 wallet_mode: own,
                 namespaces,
                 peer_metadata: rec.metadata.without_identity(),
-                verification: Some(rec.verification.clone()),
+                app_metadata: Some(rec.app_metadata.clone()),
                 app_domain: rec.app_domain.clone(),
                 expiry,
                 next_seq: 1,
@@ -968,8 +967,8 @@ pub(crate) fn session_of(c: &ConnRecord) -> Session {
             .then(|| c.peer_metadata.clone()),
         dapp_metadata: (c.role == Role::Wallet)
             .then(|| c.peer_metadata.for_wallet()),
-        verification: (c.role == Role::Wallet)
-            .then(|| c.verification.clone().unwrap_or_default()),
+        app_metadata: (c.role == Role::Wallet)
+            .then(|| c.app_metadata.clone().unwrap_or_default()),
         dapp_mode: c.dapp_mode,
         wallet_mode: c.wallet_mode,
         expiry: c.expiry,
@@ -1618,12 +1617,12 @@ impl Inner {
                 RelayEvent::MessageReceived {
                     connection_id,
                     message,
-                    app_metadata,
+                    relay_app_metadata,
                 } => {
                     rt::boxed(self.on_message(
                         &connection_id,
                         &message,
-                        app_metadata.as_ref(),
+                        relay_app_metadata.as_ref(),
                     ))
                     .await?
                 }
@@ -1726,7 +1725,7 @@ impl Inner {
                     wallet_mode: intent.own,
                     namespaces: result["namespaces"].clone(),
                     peer_metadata: metadata,
-                    verification: None,
+                    app_metadata: None,
                     app_domain: None,
                     expiry,
                     next_seq: 1,
@@ -1852,7 +1851,7 @@ impl Inner {
         self: &Arc<Self>,
         id: &str,
         wire: &WireMessage,
-        app_metadata: Option<&Value>,
+        relay_app_metadata: Option<&Value>,
     ) -> Result<(), SignError> {
         let mut st = self.state.lock().await;
         let Some(c) = st.conns.get_mut(id) else { return Ok(()) };
@@ -1966,8 +1965,8 @@ impl Inner {
                 return Ok(());
             }
         }
-        let Ok((verification, statement_invalid)) =
-            app_verification(app_metadata, &plaintext, &self.statement_ctx())
+        let Ok((app_metadata, statement_invalid)) =
+            app_metadata(relay_app_metadata, &plaintext, &self.statement_ctx())
         else {
             // The App Signature is for another message: drop it, never show
             // it, and answer a request with an error.
@@ -1989,7 +1988,7 @@ impl Inner {
         // app with an App Signature callback sends is signed; responses are
         // left alone, as dropping one would only leave a request hanging.
         if c.rec.role == Role::Wallet && is_request(&rpc) {
-            let signed_by = signed_domain(app_metadata);
+            let signed_by = signed_domain(relay_app_metadata);
             match check_pinned_domain(
                 &mut c.rec.app_domain,
                 signed_by.as_deref(),
@@ -2035,7 +2034,7 @@ impl Inner {
                 id,
                 rpc["id"].as_i64(),
                 rpc["method"].as_str(),
-                signed_domain(app_metadata),
+                signed_domain(relay_app_metadata),
                 invalid,
             );
         }
@@ -2088,7 +2087,7 @@ impl Inner {
                         .unwrap_or_default()
                         .into(),
                     request: rpc_request_of(&params["request"]),
-                    verification,
+                    app_metadata,
                 })
             }
             "wc_sessionEvent" => Some(SignEvent::SessionEvent {

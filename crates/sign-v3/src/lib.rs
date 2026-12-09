@@ -29,6 +29,6 @@ pub use {
     },
     protocol::{
         types::{DappMetadata, Redirect},
-        verify::AppVerification,
+        verify::AppMetadata,
     },
 };

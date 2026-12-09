@@ -3,7 +3,7 @@
 
 use {
     crate::{
-        AppSignatureError, AppSignatureRequest, AppSigner, AppVerification,
+        AppMetadata, AppSignatureError, AppSignatureRequest, AppSigner,
         Listener, MemoryStorage, Namespace, Namespaces, ProposalParams,
         RpcRequest, SignClient, SignConfig, SignEvent, TagCheck,
         protocol::{
@@ -140,8 +140,8 @@ fn statement_for(domain: &str) -> String {
 }
 
 /// What a valid test statement for `app.example` shows.
-fn shown_by_statement() -> AppVerification {
-    AppVerification {
+fn shown_by_statement() -> AppMetadata {
+    AppMetadata {
         domain: Some("app.example".into()),
         registrable_domain: Some("app.example".into()),
         name: Some("App".into()),
@@ -178,14 +178,14 @@ impl Listener for Events {
 }
 
 impl Events {
-    fn requests(&self) -> Vec<(RpcRequest, AppVerification)> {
+    fn requests(&self) -> Vec<(RpcRequest, AppMetadata)> {
         self.0
             .lock()
             .unwrap()
             .iter()
             .filter_map(|e| match e {
-                SignEvent::SessionRequest { request, verification, .. } => {
-                    Some((request.clone(), verification.clone()))
+                SignEvent::SessionRequest { request, app_metadata, .. } => {
+                    Some((request.clone(), app_metadata.clone()))
                 }
                 _ => None,
             })
@@ -263,23 +263,30 @@ fn params() -> ProposalParams {
 }
 
 /// `appMetadata` as the Relay delivers it: the JWT, verbatim, inside.
-fn with_signature(app_signature: &Value, mut app_metadata: Value) -> Value {
+fn with_signature(
+    app_signature: &Value,
+    mut relay_app_metadata: Value,
+) -> Value {
     if !app_signature.is_null() {
-        if app_metadata.is_null() {
-            app_metadata = json!({});
+        if relay_app_metadata.is_null() {
+            relay_app_metadata = json!({});
         }
-        app_metadata["appSignature"] = app_signature.clone();
+        relay_app_metadata["appSignature"] = app_signature.clone();
     }
-    app_metadata
+    relay_app_metadata
 }
 
-fn fetched(create: &Value, app_signature: Value, app_metadata: Value) -> Value {
+fn fetched(
+    create: &Value,
+    app_signature: Value,
+    relay_app_metadata: Value,
+) -> Value {
     json!({
         "bindingProof": create["bindingProof"],
         "proposal": create["proposal"],
         "versions": [3],
         "sealable": true,
-        "appMetadata": with_signature(&app_signature, app_metadata),
+        "appMetadata": with_signature(&app_signature, relay_app_metadata),
     })
 }
 
@@ -310,7 +317,7 @@ async fn the_proposal_is_signed_and_the_wallet_checks_it() {
         fetched(&create, app_signature.clone(), origin.clone());
     let wallet = client(&relay, Default::default()).await;
     let p = wallet.pair(uri.clone()).await.unwrap();
-    assert_eq!(p.verification, shown_by_statement());
+    assert_eq!(p.app_metadata, shown_by_statement());
 
     // The Relay altered the statement's name: no identity, and an event.
     let mut parts: Vec<String> =
@@ -327,7 +334,7 @@ async fn the_proposal_is_signed_and_the_wallet_checks_it() {
     let events = Arc::new(Events::default());
     let wallet = client(&relay, events.clone()).await;
     let p = wallet.pair(uri.clone()).await.unwrap();
-    assert_eq!(p.verification, AppVerification::default());
+    assert_eq!(p.app_metadata, AppMetadata::default());
     assert!(events.0.lock().unwrap().iter().any(|e| matches!(
         e,
         SignEvent::AppStatementInvalid { reason, domain, method, .. }
@@ -379,8 +386,8 @@ async fn the_proposal_is_signed_and_the_wallet_checks_it() {
     let wallet = client(&relay, Default::default()).await;
     let p = wallet.pair(uri).await.unwrap();
     assert_eq!(
-        p.verification,
-        AppVerification { is_scam: true, ..Default::default() }
+        p.app_metadata,
+        AppMetadata { is_scam: true, ..Default::default() }
     );
 }
 
@@ -536,12 +543,12 @@ async fn requests_carry_sub_and_the_wallet_checks_it(mode: Mode) {
         json!({ "code": -32600, "message": "app_signature_mismatch" })
     );
 
-    // The wallet's session shows the proposal's verification, and none of
+    // The wallet's session shows the proposal's app_metadata, and none of
     // the app's own identity.
     let session = wallet.sessions().await.remove(0);
     assert_eq!(session.wallet_metadata, None);
     assert_eq!(session.dapp_metadata.unwrap().description, "");
-    assert_eq!(session.verification, Some(AppVerification::default()));
+    assert_eq!(session.app_metadata, Some(AppMetadata::default()));
     let app_session = app.sessions().await.remove(0);
     assert_eq!(app_session.dapp_metadata, None);
     assert!(app_session.wallet_metadata.is_some());
@@ -818,7 +825,7 @@ async fn an_unsigned_session_is_pinned_by_its_first_signed_request() {
     let c = Connected::new(false).await;
     assert_eq!(c.pin(), None);
     let session = c.wallet.sessions().await.remove(0);
-    assert_eq!(session.verification, Some(AppVerification::default()));
+    assert_eq!(session.app_metadata, Some(AppMetadata::default()));
 
     // Before any signature: unsigned requests are shown, unverified.
     let first = c.request(1, None).await;

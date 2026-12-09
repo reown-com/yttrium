@@ -136,8 +136,8 @@ Experimental. The app's backend signs each message it sends as a JWT, the `appSi
   - The Relay refuses a signature whose `cnx` is missing or names another connection (`invalid_app_signature`, reason `connection_mismatch`), so a signature can't be replayed on another connection.
 - **The header** is `alg` (`ES384` or `ML-DSA-44`) and `kid`, required: the signing key's RFC 7638 thumbprint, not its name in the domain's document. The Relay refuses a signature without `kid` (`missing_kid`) or whose `kid` is no published key's thumbprint (`unknown_key`), and wallets give it no identity.
 - **The claims** are `iss` (the app's host), `sub`, `cnx` and `exp`. `sub` is base64url, no padding, of SHA-256 over the plaintext JSON-RPC bytes, which are `request`'s UTF-8 bytes. A monitored message's base64url-decoded `payload` is exactly these bytes, and so is a proposal's. A sealed message's payload decrypts to them. No claim covers the ciphertext: the backend couldn't check one, and `sub` binds the signature to the content. A `cth` older POC backends still sign is ignored.
-- **The wallet** reads `appMetadata`, and the JWT in its `appSignature`, from `GET /v3/connections/{id}` and from `message.received`. The JWT isn't exposed in `AppVerification`: the wallet only needs what it proves. It decodes the JWT's claims without checking its signature, since the Relay did, and never checks `exp`: a request's expiry is its own `deadline`. Then it compares `sub` with its own hash of the plaintext.
-- **`verification`** is an `AppVerification`, on `SessionProposal`, on `session_request`, and on the wallet's `Session`:
+- **The wallet** reads the Relay's `appMetadata` (`RelayAppMetadata` inside the SDK), and the JWT in its `appSignature`, from `GET /v3/connections/{id}` and from `message.received`. The JWT isn't exposed in the wallet-facing `AppMetadata`: the wallet only needs what it proves. It decodes the JWT's claims without checking its signature, since the Relay did, and never checks `exp`: a request's expiry is its own `deadline`. Then it compares `sub` with its own hash of the plaintext.
+- **`appMetadata`** is an `AppMetadata`, built from the Relay's `appMetadata`, on `SessionProposal`, on `session_request`, and on the wallet's `Session`:
 
   ```json
   { "domain"?: "app.uniswap.org", "registrableDomain"?: "uniswap.org", "name"?: "…", "icon"?: "<url>", "organizationName"?: "…", "isVerified": false, "isScam": false, "isSimilarTo"?: "…" }
@@ -403,16 +403,16 @@ Notes on the params:
   "version": 3,
   "sealable": false,
   "expiresAt": 1759313400,
-  "verification": { "domain": "app.example", "isVerified": false, "isScam": false }
+  "appMetadata": { "domain": "app.example", "isVerified": false, "isScam": false }
 }
 ```
 
 - **`id`** is the `connectionId`. Pass it to `approve` or `reject`.
 - **`proposalId`** is the JSON-RPC id, for apps that keep v2's numeric proposal ids.
 - **`version`** is the version that will be used. `0` means no version is shared, and `pair` has already rejected the request.
-- **`metadata`** is the app's description and redirect only. Who the app is comes from `verification`.
+- **`metadata`** is the app's description and redirect only. Who the app is comes from `appMetadata`.
 
-`Session`, returned by `approve` and `getSessions`, and carried by `session_connect`. An app's has `walletMetadata`; a wallet's has `dappMetadata` and `verification` instead:
+`Session`, returned by `approve` and `getSessions`, and carried by `session_connect`. An app's has `walletMetadata`; a wallet's has `dappMetadata` and `appMetadata` instead:
 
 ```json
 {
@@ -438,7 +438,7 @@ The listener receives one object per event, tagged by `type`, with camelCase fie
 | `proposal_rejected` | `topic`, `reason` | dApp: `user_rejected`, `unsupported_version` or `incompatible_intent` |
 | `proposal_expire` | `topic`, `reason` | dApp: `expired` with no answer in time, `replaced` by a newer `connect`, or `cursor_expired` |
 | `proposal_failed` | `topic`, `reason` | dApp, when the wallet's binding failed verification; the client closed the connection |
-| `session_request` | `id`, `topic`, `chainId`, `request`, `verification` | The receiver; answer with `respond` |
+| `session_request` | `id`, `topic`, `chainId`, `request`, `appMetadata` | The receiver; answer with `respond` |
 | `session_response` | `topic`, `response`, `request` | A response with no pending call, such as after a restart; `request` is the stored request it answers |
 | `session_event` | `id`, `topic`, `chainId`, `event` | The receiver; the client acknowledges it |
 | `session_update` | `id`, `topic`, `namespaces` | dApp, after the wallet's `update` |

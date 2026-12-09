@@ -81,7 +81,7 @@ pub struct Redirect {
 
 /// The app's metadata as a wallet sees it: without the self-asserted
 /// identity (`name`, `url`, `icons`). Who the app is comes from
-/// `AppVerification` only.
+/// `AppMetadata` only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
@@ -241,9 +241,9 @@ pub enum RelayEvent {
         connection_id: String,
         message: WireMessage,
         /// The Relay's view of the app, with the sender's App Signature as
-        /// `appSignature`; see `verify::AppMetadata`.
+        /// `appSignature`; see `verify::RelayAppMetadata`.
         #[serde(default, rename = "appMetadata")]
-        app_metadata: Option<Value>,
+        relay_app_metadata: Option<Value>,
     },
     #[serde(rename = "connection.established")]
     ConnectionEstablished {
