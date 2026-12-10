@@ -17,8 +17,8 @@ let yttriumXcframeworkTarget: Target = useLocalRustXcframework ?
     ) :
     .binaryTarget(
         name: "YttriumXCFramework",
-        url: "https://github.com/reown-com/yttrium/releases/download/0.10.59/libyttrium.xcframework.zip",
-        checksum: "6a3da4b1ab86bd94b24abb3d5a9624b55c441f3e7c31acbcc9420c85e505e20c"
+        url: "https://github.com/reown-com/yttrium/releases/download/0.10.61/libyttrium.xcframework.zip",
+        checksum: "dc8ee86546758d14c9f4374b9e37c2c3d3a7df4c26699c219e7ad606e1f52c30"
     )
 
 let package = Package(
