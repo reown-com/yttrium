@@ -136,27 +136,26 @@ Experimental. The app's backend signs each message it sends as a JWT, the `appSi
   - The Relay refuses a signature whose `cnx` is missing or names another connection (`invalid_app_signature`, reason `connection_mismatch`), so a signature can't be replayed on another connection.
 - **The header** is `alg` (`ES384` or `ML-DSA-44`) and `kid`, required: the signing key's RFC 7638 thumbprint, not its name in the domain's document. The Relay refuses a signature without `kid` (`missing_kid`) or whose `kid` is no published key's thumbprint (`unknown_key`), and wallets give it no identity.
 - **The claims** are `iss` (the app's host), `sub`, `cnx` and `exp`. `sub` is base64url, no padding, of SHA-256 over the plaintext JSON-RPC bytes, which are `request`'s UTF-8 bytes. A monitored message's base64url-decoded `payload` is exactly these bytes, and so is a proposal's. A sealed message's payload decrypts to them. No claim covers the ciphertext: the backend couldn't check one, and `sub` binds the signature to the content. A `cth` older POC backends still sign is ignored.
-- **The wallet** reads the Relay's `appMetadata` (`RelayAppMetadata` inside the SDK), and the JWT in its `appSignature`, from `GET /v3/connections/{id}` and from `message.received`. The JWT isn't exposed in the wallet-facing `AppMetadata`: the wallet only needs what it proves. It decodes the JWT's claims without checking its signature, since the Relay did, and never checks `exp`: a request's expiry is its own `deadline`. Then it compares `sub` with its own hash of the plaintext.
-- **`appMetadata`** is an `AppMetadata`, built from the Relay's `appMetadata`, on `SessionProposal`, on `session_request`, and on the wallet's `Session`:
-
-  ```json
-  { "domain"?: "app.uniswap.org", "registrableDomain"?: "uniswap.org", "name"?: "…", "icon"?: "<url>", "organizationName"?: "…", "isVerified": false, "isScam": false, "isSimilarTo"?: "…" }
-  ```
-
-  - `domain` is always the ASCII form: an internationalised name comes as punycode (`app.xn--uniswp-7nf.org`), never Unicode. `registrableDomain` is its eTLD+1 as the signed identity statement names it (WalletConnect computes it from the Public Suffix List, private suffixes included); absent without a valid statement, for an IP address or a bare suffix, or when it isn't `domain` or a parent of it.
-  - **Display rule:** wallets show the ASCII `domain`, never a Unicode rendering; never truncate `registrableDomain`, and emphasise it within `domain`. Truncate only the labels to its left, if anything.
-  - `organizationName` is the business WalletConnect reviewed behind the app, present only with `isVerified` (Business verified): show "`name` · by `organizationName` ✓".
-
-  - The identity (`domain`, `registrableDomain`, `name`, `icon`, `organizationName`, `isVerified`) comes only from the identity statement, once it, the JWT's signature by one of its `jwks` and the `sub` check pass. Each of the statement's `jwks` must have its RFC 7638 thumbprint as `kid`, else the statement is rejected; the JWT's `kid` must be the thumbprint of one of them, and only that key is tried: a JWT without `kid`, or whose `kid` is no listed key's thumbprint (the app's own name for the key included), gets no identity (`statement_app_key_mismatch`). There is no state: the wallet shows whatever is present.
-  - An unsigned message gives `{ isVerified: false, isScam }`, keeping only `isScam` and `isSimilarTo`.
+- **The wallet** reads the Relay's `appMetadata` (`RelayAppMetadata` inside the SDK), and the JWT in its `appSignature`, from `GET /v3/connections/{id}` and from `message.received`. The JWT isn't exposed to the wallet: it only needs what it proves. It decodes the JWT's claims without checking its signature, since the Relay did, and never checks `exp`: a request's expiry is its own `deadline`. Then it compares `sub` with its own hash of the plaintext.
+- **The app's metadata keeps its shape** (`name`, `description`, `url`, `icons`, `redirect?`) on `SessionProposal.metadata` and the wallet's `Session.peerMetadata`, but `name`, `url` and `icons` are never what the app claimed. They come only from the identity statement, once it, the JWT's signature by one of its `jwks` and the `sub` check pass:
+  - `url` is `https://` and the statement's domain, always in its ASCII form: an internationalised name comes as punycode (`https://app.xn--uniswp-7nf.org`), never Unicode. Wallets show it as is.
+  - `name` and `icons` (one WalletConnect-hosted icon) only when WalletConnect reviewed the app (Business verified).
+  - Without a valid statement (unsigned, or the statement or key didn't check out), they are empty: `""`, `""` and `[]`.
+  - `description` and `redirect` are the app's own.
+  - Each of the statement's `jwks` must have its RFC 7638 thumbprint as `kid`, else the statement is rejected; the JWT's `kid` must be the thumbprint of one of them, and only that key is tried: a JWT without `kid`, or whose `kid` is no listed key's thumbprint (the app's own name for the key included), gets no identity (`statement_app_key_mismatch`).
+  - A session whose proposal was unsigned takes the identity of the request that pins it (below).
+  - The statement's other claims (`registrableDomain`, `organizationName`, `isVerified`) and the Relay's `isSimilarTo` aren't exposed.
+- **`verifyContext` (deprecated, to be removed in a future release)** is kept on `SessionProposal` and `session_request` so wallet code written against the Verify v2/v3 context keeps working, filled from Verify v4: `{ origin?, validation, isScam }`.
+  - `validation`: `VALID` when the statement established the app's domain, else `UNKNOWN`. Never `INVALID`: a message whose App Signature is for another message is dropped, never shown.
+  - `origin`: `https://` and that verified domain; absent otherwise.
+  - `isScam`: the statement's `isScam` or the Relay's own `isScam` flag (sent for unsigned apps when flagged).
 - **A mismatch drops the message.** `sub` doesn't match, or the JWT doesn't decode:
   - **a message:** the wallet never sees it. It gets an `app_signature_mismatch` event, `{ topic, id?, method? }`, and a request is answered with the JSON-RPC error `{ code: -32600, message: "app_signature_mismatch" }`;
   - **a proposal:** `pair` fails with `app_signature_mismatch`, the same event fires, and the connection is rejected. A v3 rejection has no reason for this, so it carries none.
 - **A session stays signed.** Signing the proposal is optional. The wallet pins a session to the first domain that signs on it: the proposal's `iss` if it was signed, else the `iss` of the first accepted signed request. The pin is stored with the session, so it survives restarts.
-  - Before it's pinned, an unsigned request is shown, unverified.
+  - Before it's pinned, an unsigned request is shown, with no identity.
   - Once pinned, a request (any JSON-RPC request from the app; responses are left alone) that is unsigned is dropped, never shown: `app_signature_required` fires with `{ topic, id?, method?, domain }`, and it's answered with `{ code: -32600, message: "app_signature_required" }`.
   - One signed for another domain is dropped the same way: `app_signature_domain_changed`, `{ topic, id?, method?, domain, signedBy }`, answered with `{ code: -32600, message: "app_signature_domain_changed" }`.
-- **The app's own identity is hidden from wallets.** `SessionProposal.metadata` and the wallet's `Session.dappMetadata` are a `DappMetadata`, `{ description, redirect? }`, without `name`, `url` or `icons`. The app still sends them; the wallet SDK neither keeps nor shows them. An app's `Session.walletMetadata` is the wallet's full metadata.
 
 ### Storage
 

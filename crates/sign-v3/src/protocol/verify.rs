@@ -7,9 +7,9 @@
 //! signed identity statement as `appMetadata.statement`. The wallet checks
 //! that the JWT is bound to the message it got (`sub`), and takes the app's
 //! identity only from the statement, once the statement and the JWT's
-//! signature check out ([`super::statement`]). With a statement, the Relay
-//! sends nothing else; without one, only its scam warnings (`isScam`,
-//! `isSimilarTo`, when flagged), which are all the wallet reads besides.
+//! signature check out ([`super::statement`]). The wallet sees that identity
+//! as the app's metadata `name`, `url` and `icons`, in place of what the app
+//! claimed; without it, they are empty.
 //!
 //! What the claims cover:
 //! - `sub`: base64url, no padding, of SHA-256 over the plaintext JSON-RPC
@@ -80,20 +80,16 @@ pub fn is_expired(jwt: &str, now_s: u64) -> bool {
         .is_some_and(|exp| exp <= now_s + EXPIRY_MARGIN_S)
 }
 
-/// What the Relay says about the app: with a statement, the app's JWT and
-/// the statement only; without, only its scam warnings, when flagged. Any
-/// other field (older Relays sent `origin`, `name`, `icon`,
-/// `organizationName` and `isVerified` too) is ignored: the identity comes
-/// only from the statement.
+/// What the Relay says about the app: the app's JWT and WalletConnect's
+/// statement, or, without a statement, its scam flag when flagged. Any other
+/// field (older Relays sent `origin`, `name`, `icon`, `organizationName` and
+/// `isVerified` too) is ignored: the identity comes only from the statement.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RelayAppMetadata {
-    /// The app's JWT, verbatim. Kept out of `AppMetadata`: the wallet
-    /// only needs what it proves.
+    /// The app's JWT, verbatim. The wallet only sees what it proves.
     pub app_signature: Option<String>,
     /// Absent unless flagged.
     pub is_scam: Option<bool>,
-    /// Absent unless flagged.
-    pub is_similar_to: Option<String>,
     /// WalletConnect's identity statement, verbatim.
     pub statement: Option<String>,
 }
@@ -105,62 +101,82 @@ impl RelayAppMetadata {
             return None;
         }
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-        let b = |k: &str| v.get(k).and_then(Value::as_bool);
         Some(Self {
             app_signature: s("appSignature"),
-            is_scam: b("isScam"),
-            is_similar_to: s("isSimilarTo"),
+            is_scam: v.get("isScam").and_then(Value::as_bool),
             statement: s("statement"),
         })
     }
 }
 
-/// What the wallet shows about the app: the identity comes from
-/// WalletConnect's statement in the Relay's `appMetadata`, after the SDK
-/// checked the statement, the app's signature, and that the signature is for
-/// this message; the scam warnings from it or from the Relay. Never from the
-/// app's own metadata. The wallet shows what's present.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
-#[serde(rename_all = "camelCase")]
-pub struct AppMetadata {
+/// Who the app is, from WalletConnect's statement in the Relay's
+/// `appMetadata`, after the SDK checked the statement, the app's signature,
+/// and that the signature is for this message. Never from the app's own
+/// metadata. The wallet sees it as the app's metadata `name`, `url` and
+/// `icons` ([`super::types::Metadata::with_identity`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppIdentity {
     /// The domain the Relay verified the signature for, e.g.
     /// `app.uniswap.org`. Always the ASCII form (punycode for an
     /// internationalised name, e.g. `app.xn--uniswp-7nf.org`), never Unicode,
     /// so look-alike characters can't pass for another domain.
-    ///
-    /// Display rule: show this ASCII form, never a Unicode rendering of it.
-    /// Never truncate `registrable_domain`, and emphasise it (e.g. bold)
-    /// within `domain`: it's the part that says who controls the domain.
-    /// Truncate only the labels to its left, if anything.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
-    /// `domain`'s registrable domain (eTLD+1), e.g. `uniswap.org` for
-    /// `app.uniswap.org`, or `alice.github.io`: the identity statement's
-    /// `registrableDomain`, which WalletConnect computes from the Public
-    /// Suffix List (private suffixes included). ASCII, like `domain`. Absent
-    /// without a valid statement, when the statement has none (an IP address,
-    /// a bare public suffix), or when it isn't `domain` or a parent of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registrable_domain: Option<String>,
     /// Only when WalletConnect reviewed the app.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Only when WalletConnect reviewed the app; hosted by WalletConnect.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    /// The business WalletConnect reviewed behind the app, only with
-    /// `is_verified` (Business verified). Show "`name` · by
-    /// `organization_name` ✓".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub organization_name: Option<String>,
-    #[serde(default)]
-    pub is_verified: bool,
-    #[serde(default)]
+    /// Flagged as a scam, by the statement or the Relay.
     pub is_scam: bool,
-    /// A domain this app looks like.
+}
+
+impl AppIdentity {
+    /// The deprecated [`VerifyContext`], filled from this identity.
+    pub fn verify_context(&self) -> VerifyContext {
+        VerifyContext {
+            origin: self.domain.as_ref().map(|d| format!("https://{d}")),
+            validation: if self.domain.is_some() {
+                VerifyValidation::Valid
+            } else {
+                VerifyValidation::Unknown
+            },
+            is_scam: self.is_scam,
+        }
+    }
+}
+
+/// Deprecated: will be removed in a future release. Kept so wallet code
+/// written against the Verify v2/v3 context keeps working; filled from Verify
+/// v4 ([`AppIdentity::verify_context`]):
+/// - `validation`: `VALID` when WalletConnect's statement established the
+///   app's domain, else `UNKNOWN`. Never `INVALID`: a message whose App
+///   Signature is for another message is dropped, never shown.
+/// - `origin`: `https://` and that verified domain, else absent.
+/// - `is_scam`: the statement's or the Relay's scam flag.
+///
+/// The verified name, url and icons are also the app's metadata `name`,
+/// `url` and `icons`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub is_similar_to: Option<String>,
+    pub origin: Option<String>,
+    pub validation: VerifyValidation,
+    pub is_scam: bool,
+}
+
+/// Deprecated with [`VerifyContext`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum VerifyValidation {
+    #[default]
+    Unknown,
+    Valid,
+    /// Never set since Verify v4; kept for compatibility.
+    Invalid,
 }
 
 /// The JSON-RPC error code a wallet answers a request it dropped for its App
@@ -182,7 +198,7 @@ pub fn is_bound(jwt: &str, plaintext: &[u8]) -> bool {
 
 /// The domain a received message's App Signature is for: its `iss`. `None`
 /// when unsigned. The Relay only delivers a signature it accepted, so `iss`
-/// is a domain it verified; call it after [`app_metadata`] checked `sub`.
+/// is a domain it verified; call it after [`app_identity`] checked `sub`.
 pub fn signed_domain(relay_app_metadata: Option<&Value>) -> Option<String> {
     let md = relay_app_metadata.and_then(RelayAppMetadata::from_value)?;
     decode_claims(md.app_signature.as_deref()?)?.iss
@@ -252,45 +268,30 @@ pub fn ascii_domain(origin: &str) -> Option<String> {
     idna::domain_to_ascii(host).ok().filter(|h| !h.is_empty())
 }
 
-/// The registrable domain a statement names for the ASCII hostname
-/// `domain`, in its ASCII form: `None` unless it is `domain` or a parent of
-/// it, so a wallet never emphasises something `domain` doesn't end with.
-pub fn registrable_domain(domain: &str, claimed: &str) -> Option<String> {
-    let claimed = ascii_domain(claimed)?;
-    let within = domain == claimed
-        || domain
-            .strip_suffix(&claimed)
-            .is_some_and(|rest| rest.ends_with('.'));
-    within.then_some(claimed)
-}
-
 /// The verification of one received message or proposal. `plaintext` is the
-/// JSON-RPC bytes after decoding or decrypting. With the verification, why
-/// the statement didn't establish the app's identity, when it was signed but
-/// shows as unverified.
+/// JSON-RPC bytes after decoding or decrypting. With the identity, why the
+/// statement didn't establish it, when it was signed but shows none.
 ///
-/// Unsigned: no identity, only the Relay's scam warnings. Signed for another
-/// message (`sub`): [`AppSignatureMismatch`]. Signed, with a statement that
-/// checks out and a JWT one of its keys signed: the identity from the
-/// statement. Signed otherwise (no statement, an invalid or expired one, or
-/// the JWT signed by a key it doesn't list): no identity, only the warnings.
-/// Warnings only ever take trust away, so the Relay's and the statement's
-/// are both kept.
-pub fn app_metadata(
+/// Unsigned: no identity. Signed for another message (`sub`):
+/// [`AppSignatureMismatch`]. Signed, with a statement that checks out and a
+/// JWT one of its keys signed: the identity from the statement. Signed
+/// otherwise (no statement, an invalid or expired one, or the JWT signed by a
+/// key it doesn't list): no identity. `is_scam` either way, from the
+/// statement or the Relay: flags only ever take trust away.
+pub fn app_identity(
     relay_app_metadata: Option<&Value>,
     plaintext: &[u8],
     ctx: &statement::Context<'_>,
-) -> Result<(AppMetadata, Option<StatementInvalid>), AppSignatureMismatch> {
+) -> Result<(AppIdentity, Option<StatementInvalid>), AppSignatureMismatch> {
     let md = relay_app_metadata
         .and_then(RelayAppMetadata::from_value)
         .unwrap_or_default();
-    let screening = AppMetadata {
+    let screening = AppIdentity {
         is_scam: md.is_scam.unwrap_or(false),
-        is_similar_to: md.is_similar_to.clone(),
         ..Default::default()
     };
     let Some(jwt) = md.app_signature.as_deref() else {
-        // Unsigned: no identity, only the warnings.
+        // Unsigned: no identity, only the Relay's scam flag.
         return Ok((screening, None));
     };
     if !is_bound(jwt, plaintext) {
@@ -309,22 +310,12 @@ pub fn app_metadata(
         Ok(st) => st,
         Err(invalid) => return Ok((screening, Some(invalid))),
     };
-    let domain = ascii_domain(&st.domain);
-    let is_verified = st.is_verified();
     Ok((
-        AppMetadata {
-            registrable_domain: domain
-                .as_deref()
-                .zip(st.registrable_domain.as_deref())
-                .and_then(|(d, r)| registrable_domain(d, r)),
-            domain,
+        AppIdentity {
+            domain: ascii_domain(&st.domain),
             name: st.name,
             icon: st.icon,
-            // A business name stands for Business verified: never without it.
-            organization_name: st.organization_name.filter(|_| is_verified),
-            is_verified,
             is_scam: st.is_scam || screening.is_scam,
-            is_similar_to: st.is_similar_to.or(screening.is_similar_to),
         },
         None,
     ))
@@ -401,11 +392,11 @@ mod tests {
     fn check(
         md: &Value,
         plaintext: &[u8],
-    ) -> Result<(AppMetadata, Option<StatementInvalid>), AppSignatureMismatch>
+    ) -> Result<(AppIdentity, Option<StatementInvalid>), AppSignatureMismatch>
     {
         let keys = keys();
         let ctx = statement::Context { keys: &keys, now_s: NOW };
-        app_metadata(Some(md), plaintext, &ctx)
+        app_identity(Some(md), plaintext, &ctx)
     }
 
     /// A signed request from [`DOMAIN`] by the app key, bound to `RPC`.
@@ -413,16 +404,18 @@ mod tests {
         app_jwt(&json!({ "iss": DOMAIN, "sub": hash_b64u(RPC) }))
     }
 
-    fn business_verified() -> AppMetadata {
-        AppMetadata {
+    fn business_verified() -> AppIdentity {
+        AppIdentity {
             domain: Some(DOMAIN.into()),
-            registrable_domain: Some("example.com".into()),
             name: Some("App".into()),
             icon: Some("https://i".into()),
-            organization_name: Some("App Inc.".into()),
-            is_verified: true,
-            ..Default::default()
+            is_scam: false,
         }
+    }
+
+    /// No identity, flagged by the Relay.
+    fn flagged() -> AppIdentity {
+        AppIdentity { is_scam: true, ..Default::default() }
     }
 
     #[test]
@@ -435,14 +428,14 @@ mod tests {
             parsed,
             RelayAppMetadata {
                 app_signature: Some(good_sig()),
+                is_scam: None,
                 statement: Some(statement(DOMAIN, NOW)),
-                ..Default::default()
             }
         );
         assert_eq!(check(&md, RPC).unwrap(), (business_verified(), None));
-        // Unsigned and flagged: only the warnings.
+        // Unsigned: no identity, whatever else the Relay sent, only its flag.
         let md = json!({ "isScam": true, "isSimilarTo": "bank.example" });
-        assert_eq!(check(&md, RPC).unwrap(), (default_with_warnings(), None));
+        assert_eq!(check(&md, RPC).unwrap(), (flagged(), None));
     }
 
     #[test]
@@ -459,44 +452,61 @@ mod tests {
         c["isVerified"] = json!(false);
         c.as_object_mut().unwrap().remove("name");
         c.as_object_mut().unwrap().remove("icon");
-        // A business name without Business verified isn't shown.
         let md =
             signed(&good_sig(), json!({ "statement": statement_with(&c) }));
         assert_eq!(
             check(&md, RPC).unwrap().0,
-            AppMetadata {
-                domain: Some(DOMAIN.into()),
-                registrable_domain: Some("example.com".into()),
-                ..Default::default()
-            }
+            AppIdentity { domain: Some(DOMAIN.into()), ..Default::default() }
         );
     }
 
     #[test]
-    fn warnings_from_either_are_kept() {
+    fn scam_flags_from_either_are_kept() {
         let mut c = testing::claims(DOMAIN, NOW);
         c["isScam"] = json!(true);
         let md =
             signed(&good_sig(), json!({ "statement": statement_with(&c) }));
-        assert!(check(&md, RPC).unwrap().0.is_scam);
-        // The Relay's only reduce trust, so they count too.
+        let (v, _) = check(&md, RPC).unwrap();
+        assert!(v.is_scam);
+        assert_eq!(v.domain.as_deref(), Some(DOMAIN));
+        // The Relay's only reduce trust, so it counts too.
         let md = signed(
             &good_sig(),
-            json!({ "isScam": true, "isSimilarTo": "app.exarnple.com", "statement": statement(DOMAIN, NOW) }),
+            json!({ "isScam": true, "statement": statement(DOMAIN, NOW) }),
         );
-        let (v, invalid) = check(&md, RPC).unwrap();
-        assert_eq!(invalid, None);
-        assert!(v.is_scam && v.is_verified);
-        assert_eq!(v.is_similar_to.as_deref(), Some("app.exarnple.com"));
+        assert_eq!(
+            check(&md, RPC).unwrap(),
+            (AppIdentity { is_scam: true, ..business_verified() }, None)
+        );
     }
 
-    /// The default wallet view, with the Relay's warnings.
-    fn default_with_warnings() -> AppMetadata {
-        AppMetadata {
-            is_scam: true,
-            is_similar_to: Some("bank.example".into()),
-            ..Default::default()
-        }
+    #[test]
+    fn the_verify_context_is_filled_from_the_identity() {
+        assert_eq!(
+            business_verified().verify_context(),
+            VerifyContext {
+                origin: Some(format!("https://{DOMAIN}")),
+                validation: VerifyValidation::Valid,
+                is_scam: false,
+            }
+        );
+        assert_eq!(
+            flagged().verify_context(),
+            VerifyContext {
+                origin: None,
+                validation: VerifyValidation::Unknown,
+                is_scam: true,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(business_verified().verify_context()).unwrap(),
+            json!({ "origin": "https://app.example.com", "validation": "VALID", "isScam": false })
+        );
+        assert_eq!(
+            serde_json::to_value(AppIdentity::default().verify_context())
+                .unwrap(),
+            json!({ "validation": "UNKNOWN", "isScam": false })
+        );
     }
 
     #[test]
@@ -510,7 +520,7 @@ mod tests {
         };
         let reason = |st| {
             let (v, invalid) = check(&relay(st), RPC).unwrap();
-            assert_eq!(v, default_with_warnings());
+            assert_eq!(v, flagged());
             invalid.unwrap()
         };
         assert_eq!(reason(None), StatementInvalid::Missing);
@@ -549,7 +559,7 @@ mod tests {
         let md = json!({ "appSignature": other, "statement": statement(DOMAIN, NOW), "isScam": true, "isSimilarTo": "bank.example" });
         assert_eq!(
             check(&md, RPC).unwrap(),
-            (default_with_warnings(), Some(StatementInvalid::AppKeyMismatch))
+            (flagged(), Some(StatementInvalid::AppKeyMismatch))
         );
         // Signed by a key the wallet doesn't trust.
         let keys = TrustedStatementKeys::from_config(Some(
@@ -557,7 +567,7 @@ mod tests {
         ));
         let ctx = statement::Context { keys: &keys, now_s: NOW };
         assert_eq!(
-            app_metadata(Some(&relay(Some(statement(DOMAIN, NOW)))), RPC, &ctx)
+            app_identity(Some(&relay(Some(statement(DOMAIN, NOW)))), RPC, &ctx)
                 .unwrap()
                 .1,
             Some(StatementInvalid::UnknownKey)
@@ -592,61 +602,6 @@ mod tests {
     }
 
     #[test]
-    fn the_registrable_domain_comes_from_the_statement() {
-        let with = |domain: &str, registrable: Option<&str>| {
-            let mut c = testing::claims(domain, NOW);
-            match registrable {
-                Some(r) => c["registrableDomain"] = json!(r),
-                None => {
-                    c.as_object_mut().unwrap().remove("registrableDomain");
-                }
-            }
-            let sig = app_jwt(&json!({ "iss": domain, "sub": hash_b64u(RPC) }));
-            let md = signed(&sig, json!({ "statement": statement_with(&c) }));
-            let v = check(&md, RPC).unwrap().0;
-            (v.domain, v.registrable_domain)
-        };
-        let some = |d: &str, r: &str| (Some(d.into()), Some(r.into()));
-        assert_eq!(
-            with(DOMAIN, Some("example.com")),
-            some(DOMAIN, "example.com")
-        );
-        // Taken as signed: the SDK has no Public Suffix List of its own.
-        assert_eq!(
-            with("shop.example.co.uk", Some("example.co.uk")),
-            some("shop.example.co.uk", "example.co.uk")
-        );
-        assert_eq!(
-            with("alice.github.io", Some("alice.github.io")),
-            some("alice.github.io", "alice.github.io")
-        );
-        assert_eq!(
-            with("app.xn--uniswp-7nf.org", Some("xn--uniswp-7nf.org")),
-            some("app.xn--uniswp-7nf.org", "xn--uniswp-7nf.org")
-        );
-        // In its ASCII form, even if the claim isn't.
-        assert_eq!(
-            with("app.xn--uniswp-7nf.org", Some("unisw\u{430}p.org")),
-            some("app.xn--uniswp-7nf.org", "xn--uniswp-7nf.org")
-        );
-        // Absent: none (an IP address, a bare suffix, an older statement).
-        assert_eq!(with(DOMAIN, None), (Some(DOMAIN.into()), None));
-        // Not the domain or a parent of it: dropped.
-        assert_eq!(
-            with(DOMAIN, Some("other.com")),
-            (Some(DOMAIN.into()), None)
-        );
-        assert_eq!(
-            with(DOMAIN, Some("ample.com")),
-            (Some(DOMAIN.into()), None)
-        );
-        // Without a valid statement: none, like the rest of the identity.
-        let sig = app_jwt(&json!({ "iss": DOMAIN, "sub": hash_b64u(RPC) }));
-        let md = signed(&sig, json!({ "origin": "https://app.example.com" }));
-        assert_eq!(check(&md, RPC).unwrap().0.registrable_domain, None);
-    }
-
-    #[test]
     fn the_wallet_never_checks_the_apps_exp() {
         // Long expired: the wallet only checks what the JWT is bound to.
         let sig =
@@ -661,14 +616,14 @@ mod tests {
     }
 
     #[test]
-    fn unsigned_requests_keep_only_screening() {
+    fn unsigned_requests_have_no_identity() {
         let md = json!({ "origin": "https://evil.example", "name": "Bank", "icon": "i", "isVerified": true, "isScam": true, "isSimilarTo": "bank.example", "statement": statement(DOMAIN, NOW) });
-        assert_eq!(check(&md, RPC).unwrap(), (default_with_warnings(), None));
+        assert_eq!(check(&md, RPC).unwrap(), (flagged(), None));
         let keys = keys();
         let ctx = statement::Context { keys: &keys, now_s: NOW };
         assert_eq!(
-            app_metadata(None, RPC, &ctx).unwrap(),
-            (AppMetadata::default(), None)
+            app_identity(None, RPC, &ctx).unwrap(),
+            (AppIdentity::default(), None)
         );
     }
 
@@ -772,25 +727,5 @@ mod tests {
         );
         assert_eq!(e.code(), "app_signature_domain_changed");
         assert_eq!(pin.as_deref(), Some("app.example"));
-    }
-
-    #[test]
-    fn serializes_as_the_wallet_ui_shape() {
-        let v = AppMetadata {
-            domain: Some("app.example.com".into()),
-            registrable_domain: Some("example.com".into()),
-            name: Some("App".into()),
-            organization_name: Some("Example Inc.".into()),
-            is_verified: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            serde_json::to_value(&v).unwrap(),
-            json!({ "domain": "app.example.com", "registrableDomain": "example.com", "name": "App", "organizationName": "Example Inc.", "isVerified": true, "isScam": false })
-        );
-        assert_eq!(
-            serde_json::to_value(AppMetadata::default()).unwrap(),
-            json!({ "isVerified": false, "isScam": false })
-        );
     }
 }

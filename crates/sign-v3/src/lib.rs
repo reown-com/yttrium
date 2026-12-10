@@ -28,7 +28,7 @@ pub use {
         MemoryStorage, Storage, StorageError,
     },
     protocol::{
-        types::{DappMetadata, Redirect},
-        verify::AppMetadata,
+        types::Redirect,
+        verify::{VerifyContext, VerifyValidation},
     },
 };

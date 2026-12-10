@@ -1,10 +1,8 @@
 use {
     crate::protocol::{
         statement::StatementJwk,
-        types::{
-            DappIntent, DappMetadata, Metadata, Mode, PeerRequirement, Role,
-        },
-        verify::AppMetadata,
+        types::{DappIntent, Metadata, Mode, PeerRequirement, Role},
+        verify::VerifyContext,
     },
     serde::{Deserialize, Serialize},
     std::collections::HashMap,
@@ -203,15 +201,10 @@ pub struct Session {
     pub role: Role,
     pub version: u32,
     pub namespaces: Namespaces,
-    /// App side: the wallet's metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wallet_metadata: Option<Metadata>,
-    /// Wallet side: the app's metadata, without its self-asserted identity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dapp_metadata: Option<DappMetadata>,
-    /// Wallet side: the proposal's `app_metadata`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_metadata: Option<AppMetadata>,
+    /// The peer's metadata. Wallet side, the app's `name`, `url` and `icons`
+    /// are what WalletConnect vouches for, never what the app claimed: see
+    /// [`SessionProposal::metadata`].
+    pub peer_metadata: Metadata,
     pub dapp_mode: Mode,
     pub wallet_mode: Mode,
     pub expiry: u64,
@@ -226,17 +219,21 @@ pub struct SessionProposal {
     /// The proposal's JSON-RPC id, for v2-style numeric proposal ids.
     pub proposal_id: i64,
     pub params: ProposalParams,
-    /// The app's metadata without its self-asserted identity: who the app
-    /// is comes from `app_metadata` only.
-    pub metadata: DappMetadata,
+    /// The app's metadata. Verify v4: `name`, `url` and `icons` come only
+    /// from the identity WalletConnect vouches for (its signed statement,
+    /// once the SDK checked it and the app's signature): `url` is
+    /// `https://` and the verified domain. Without one they are empty.
+    /// `description` and `redirect` are the app's own.
+    pub metadata: Metadata,
     pub intent: DappIntent,
     pub versions: Vec<u32>,
     pub version: u32,
     pub sealable: bool,
     pub expires_at: u64,
-    /// Verify v4: what the Relay vouches for about the app.
+    /// Deprecated: will be removed in a future release. Filled from Verify
+    /// v4, see [`VerifyContext`].
     #[serde(default)]
-    pub app_metadata: AppMetadata,
+    pub verify_context: VerifyContext,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -283,8 +280,9 @@ pub enum SignEvent {
         topic: String,
         chain_id: String,
         request: RpcRequest,
-        /// Verify v4: what the Relay vouches for about the requesting app.
-        app_metadata: AppMetadata,
+        /// Deprecated: will be removed in a future release. Filled from
+        /// Verify v4 for this request, see [`VerifyContext`].
+        verify_context: VerifyContext,
     },
     /// A response with no pending call, e.g. after a restart, with the stored request it answers.
     SessionResponse {
@@ -359,7 +357,7 @@ pub enum SignEvent {
     /// `statement_malformed`, `statement_unknown_key`,
     /// `statement_bad_signature`, `statement_expired`,
     /// `statement_domain_mismatch` or `statement_app_key_mismatch`). It was
-    /// delivered, shown as unverified (with any scam warnings). `domain` is
+    /// delivered without the identity (empty `name`, `url`, `icons`). `domain` is
     /// the App Signature's `iss`.
     AppStatementInvalid {
         topic: String,
@@ -460,10 +458,7 @@ mod json_shape_tests {
                 method: "personal_sign".into(),
                 params: r#"["0xdead","0xabc"]"#.into(),
             },
-            app_metadata: AppMetadata {
-                domain: Some("app.example".into()),
-                ..Default::default()
-            },
+            verify_context: VerifyContext::default(),
         };
         assert_eq!(
             serde_json::to_value(&e).unwrap(),
@@ -473,7 +468,7 @@ mod json_shape_tests {
                 "topic": "c_1",
                 "chainId": "eip155:1",
                 "request": { "method": "personal_sign", "params": ["0xdead", "0xabc"] },
-                "appMetadata": { "domain": "app.example", "isVerified": false, "isScam": false }
+                "verifyContext": { "validation": "UNKNOWN", "isScam": false }
             })
         );
         let r = SignEvent::SessionResponse {

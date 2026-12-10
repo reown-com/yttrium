@@ -48,7 +48,7 @@ use {
             },
             uri::{build_uri, is_connection_id, parse_uri},
             verify::{
-                APP_SIGNATURE_MISMATCH_CODE, PinnedDomainError, app_metadata,
+                APP_SIGNATURE_MISMATCH_CODE, PinnedDomainError, app_identity,
                 check_pinned_domain, is_expired, signed_domain,
             },
         },
@@ -498,16 +498,16 @@ impl SignClient {
                 return Err(err("invalid_request", "proposal method"));
             }
             // A proposal is never sealed: its payload is the plaintext.
-            let app_metadata = app_metadata(
+            let identity = app_identity(
                 fetched.get("appMetadata"),
                 &m.payload_bytes,
                 &i.statement_ctx(),
             );
-            Ok((versions, intent, dapp_pub_s, rpc, app_metadata))
+            Ok((versions, intent, dapp_pub_s, rpc, identity))
         })()?;
-        let (dapp_versions, dapp_intent, dapp_pub, rpc, app_metadata) = checked;
+        let (dapp_versions, dapp_intent, dapp_pub, rpc, identity) = checked;
         let app_domain = signed_domain(fetched.get("appMetadata"));
-        let Ok((app_metadata, statement_invalid)) = app_metadata else {
+        let Ok((identity, statement_invalid)) = identity else {
             // The App Signature is for another proposal: drop it, and tell the
             // app with a rejection. v3 rejections carry no reason for this.
             let rejection =
@@ -548,19 +548,20 @@ impl SignClient {
             .max()
             .unwrap_or(0);
         let mut params = rpc.value["params"].clone();
-        // The app's self-asserted identity is never kept or shown.
+        // The app's self-asserted name, url and icons are never kept or
+        // shown: they are the verified identity's, or empty.
         let metadata = params
             .as_object_mut()
             .and_then(|o| o.remove("metadata"))
             .and_then(|m| ijson::from_value::<Metadata>(&m))
-            .map(|m| m.without_identity())
             .unwrap_or(Metadata {
                 name: String::new(),
                 description: String::new(),
                 url: String::new(),
                 icons: vec![],
                 redirect: None,
-            });
+            })
+            .with_identity(&identity);
         let rec = WalletProp {
             id: id.clone(),
             dapp_intent,
@@ -573,7 +574,6 @@ impl SignClient {
                 .map_err(|e| err("invalid_request", e.0))?,
             params: params.clone(),
             metadata: metadata.clone(),
-            app_metadata: app_metadata.clone(),
             app_domain,
             expires_at: u.expiry_timestamp,
             pending: None,
@@ -609,13 +609,13 @@ impl SignClient {
             id,
             proposal_id: rec.proposal_id,
             params: ijson::from_value(&params).unwrap_or_default(),
-            metadata: metadata.for_wallet(),
+            metadata,
             intent: dapp_intent,
             versions: dapp_versions,
             version,
             sealable: rec.sealable,
             expires_at: rec.expires_at,
-            app_metadata,
+            verify_context: identity.verify_context(),
         };
         i.emit(SignEvent::SessionProposal { proposal: proposal.clone() });
         Ok(proposal)
@@ -740,8 +740,7 @@ impl SignClient {
                 dapp_mode: rec.dapp_intent.own,
                 wallet_mode: own,
                 namespaces,
-                peer_metadata: rec.metadata.without_identity(),
-                app_metadata: Some(rec.app_metadata.clone()),
+                peer_metadata: rec.metadata.clone(),
                 app_domain: rec.app_domain.clone(),
                 expiry,
                 next_seq: 1,
@@ -963,12 +962,7 @@ pub(crate) fn session_of(c: &ConnRecord) -> Session {
         role: c.role,
         version: c.version,
         namespaces: ijson::from_value(&c.namespaces).unwrap_or_default(),
-        wallet_metadata: (c.role == Role::Dapp)
-            .then(|| c.peer_metadata.clone()),
-        dapp_metadata: (c.role == Role::Wallet)
-            .then(|| c.peer_metadata.for_wallet()),
-        app_metadata: (c.role == Role::Wallet)
-            .then(|| c.app_metadata.clone().unwrap_or_default()),
+        peer_metadata: c.peer_metadata.clone(),
         dapp_mode: c.dapp_mode,
         wallet_mode: c.wallet_mode,
         expiry: c.expiry,
@@ -1725,7 +1719,6 @@ impl Inner {
                     wallet_mode: intent.own,
                     namespaces: result["namespaces"].clone(),
                     peer_metadata: metadata,
-                    app_metadata: None,
                     app_domain: None,
                     expiry,
                     next_seq: 1,
@@ -1965,8 +1958,8 @@ impl Inner {
                 return Ok(());
             }
         }
-        let Ok((app_metadata, statement_invalid)) =
-            app_metadata(relay_app_metadata, &plaintext, &self.statement_ctx())
+        let Ok((identity, statement_invalid)) =
+            app_identity(relay_app_metadata, &plaintext, &self.statement_ctx())
         else {
             // The App Signature is for another message: drop it, never show
             // it, and answer a request with an error.
@@ -1993,7 +1986,13 @@ impl Inner {
                 &mut c.rec.app_domain,
                 signed_by.as_deref(),
             ) {
-                Ok(true) => self.save_conn(c, false).await?,
+                Ok(true) => {
+                    // Pinned by this request, as the proposal was unsigned:
+                    // the session now shows who signed it.
+                    c.rec.peer_metadata =
+                        c.rec.peer_metadata.with_identity(&identity);
+                    self.save_conn(c, false).await?
+                }
                 Ok(false) => {}
                 Err(e) => {
                     drop(st);
@@ -2087,7 +2086,7 @@ impl Inner {
                         .unwrap_or_default()
                         .into(),
                     request: rpc_request_of(&params["request"]),
-                    app_metadata,
+                    verify_context: identity.verify_context(),
                 })
             }
             "wc_sessionEvent" => Some(SignEvent::SessionEvent {

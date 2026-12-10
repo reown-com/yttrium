@@ -8,7 +8,6 @@ use {
             encoding::{b64u, from_b64u},
             replay::ReplayWindow,
             types::{DappIntent, Metadata, Mode, Role, WireMessage},
-            verify::AppMetadata,
         },
         rt::{BoxFut, boxed},
     },
@@ -118,11 +117,9 @@ pub struct ConnRecord {
     pub dapp_mode: Mode,
     pub wallet_mode: Mode,
     pub namespaces: Value,
-    /// On the wallet side, without the app's self-asserted identity.
+    /// On the wallet side, `name`, `url` and `icons` are the verified
+    /// identity ([`Metadata::with_identity`]), never the app's claim.
     pub peer_metadata: Metadata,
-    /// Wallet side: the proposal's `app_metadata`.
-    #[serde(default)]
-    pub app_metadata: Option<AppMetadata>,
     /// Wallet side: the domain the session is pinned to, the first that
     /// signed on it (the proposal's `iss`, else the first accepted signed
     /// request's). Once set, requests must be signed by it
@@ -228,10 +225,9 @@ pub struct WalletProp {
     pub sealable: bool,
     pub proposal_id: i64,
     pub params: Value,
-    /// Without the app's self-asserted identity.
+    /// `name`, `url` and `icons` are the verified identity
+    /// ([`Metadata::with_identity`]), never the app's claim.
     pub metadata: Metadata,
-    #[serde(default)]
-    pub app_metadata: AppMetadata,
     /// The proposal's App Signature `iss`, when it was signed: the session
     /// is pinned to it from the start.
     #[serde(default, skip_serializing_if = "Option::is_none")]

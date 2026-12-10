@@ -3,9 +3,9 @@
 
 use {
     crate::{
-        AppMetadata, AppSignatureError, AppSignatureRequest, AppSigner,
-        Listener, MemoryStorage, Namespace, Namespaces, ProposalParams,
-        RpcRequest, SignClient, SignConfig, SignEvent, TagCheck,
+        AppSignatureError, AppSignatureRequest, AppSigner, Listener,
+        MemoryStorage, Namespace, Namespaces, ProposalParams, RpcRequest,
+        SignClient, SignConfig, SignEvent, TagCheck,
         protocol::{
             encoding::{b64u, from_b64u},
             statement,
@@ -139,17 +139,19 @@ fn statement_for(domain: &str) -> String {
     statement::testing::statement(domain, now_s())
 }
 
+/// The `name`, `url` and `icons` a wallet sees in an app's metadata.
+fn identity(m: &Metadata) -> (&str, &str, Vec<&str>) {
+    (&m.name, &m.url, m.icons.iter().map(String::as_str).collect())
+}
+
 /// What a valid test statement for `app.example` shows.
-fn shown_by_statement() -> AppMetadata {
-    AppMetadata {
-        domain: Some("app.example".into()),
-        registrable_domain: Some("app.example".into()),
-        name: Some("App".into()),
-        icon: Some("https://i".into()),
-        organization_name: Some("App Inc.".into()),
-        is_verified: true,
-        ..Default::default()
-    }
+fn shown_by_statement() -> (&'static str, &'static str, Vec<&'static str>) {
+    ("App", "https://app.example", vec!["https://i"])
+}
+
+/// No verified identity: empty, never the app's claim.
+fn no_identity() -> (&'static str, &'static str, Vec<&'static str>) {
+    ("", "", vec![])
 }
 
 #[async_trait::async_trait]
@@ -178,14 +180,14 @@ impl Listener for Events {
 }
 
 impl Events {
-    fn requests(&self) -> Vec<(RpcRequest, AppMetadata)> {
+    fn requests(&self) -> Vec<RpcRequest> {
         self.0
             .lock()
             .unwrap()
             .iter()
             .filter_map(|e| match e {
-                SignEvent::SessionRequest { request, app_metadata, .. } => {
-                    Some((request.clone(), app_metadata.clone()))
+                SignEvent::SessionRequest { request, .. } => {
+                    Some(request.clone())
                 }
                 _ => None,
             })
@@ -317,7 +319,21 @@ async fn the_proposal_is_signed_and_the_wallet_checks_it() {
         fetched(&create, app_signature.clone(), origin.clone());
     let wallet = client(&relay, Default::default()).await;
     let p = wallet.pair(uri.clone()).await.unwrap();
-    assert_eq!(p.app_metadata, shown_by_statement());
+    assert_eq!(identity(&p.metadata), shown_by_statement());
+    // The deprecated verify context, filled from the statement.
+    assert_eq!(
+        p.verify_context,
+        crate::VerifyContext {
+            origin: Some("https://app.example".into()),
+            validation: crate::VerifyValidation::Valid,
+            is_scam: false,
+        }
+    );
+    // The app's own description and redirect stay.
+    assert_eq!(
+        p.metadata.redirect.as_ref().and_then(|r| r.native.as_deref()),
+        Some("app://")
+    );
 
     // The Relay altered the statement's name: no identity, and an event.
     let mut parts: Vec<String> =
@@ -334,7 +350,7 @@ async fn the_proposal_is_signed_and_the_wallet_checks_it() {
     let events = Arc::new(Events::default());
     let wallet = client(&relay, events.clone()).await;
     let p = wallet.pair(uri.clone()).await.unwrap();
-    assert_eq!(p.app_metadata, AppMetadata::default());
+    assert_eq!(identity(&p.metadata), no_identity());
     assert!(events.0.lock().unwrap().iter().any(|e| matches!(
         e,
         SignEvent::AppStatementInvalid { reason, domain, method, .. }
@@ -377,7 +393,7 @@ async fn the_proposal_is_signed_and_the_wallet_checks_it() {
         json!({ "connectionId": CONNECTION_ID })
     );
 
-    // Unsigned: only the screening flags, whatever else an older Relay sent.
+    // Unsigned: no identity, whatever else an older Relay sent.
     *relay.fetch.lock().unwrap() = fetched(
         &create,
         Value::Null,
@@ -385,9 +401,15 @@ async fn the_proposal_is_signed_and_the_wallet_checks_it() {
     );
     let wallet = client(&relay, Default::default()).await;
     let p = wallet.pair(uri).await.unwrap();
+    assert_eq!(identity(&p.metadata), no_identity());
+    // Only the Relay's scam flag, in the deprecated verify context.
     assert_eq!(
-        p.app_metadata,
-        AppMetadata { is_scam: true, ..Default::default() }
+        p.verify_context,
+        crate::VerifyContext {
+            origin: None,
+            validation: crate::VerifyValidation::Unknown,
+            is_scam: true,
+        }
     );
 }
 
@@ -523,7 +545,6 @@ async fn requests_carry_sub_and_the_wallet_checks_it(mode: Mode) {
     // Only the first request reaches the wallet.
     let got = wallet_events.requests();
     assert_eq!(got.len(), 1);
-    assert_eq!(got[0].1, shown_by_statement());
     // The second is dropped, reported, and answered with an error.
     let second_rpc: Value =
         serde_json::from_str(&signer.seen.lock().unwrap()[2].request).unwrap();
@@ -543,15 +564,17 @@ async fn requests_carry_sub_and_the_wallet_checks_it(mode: Mode) {
         json!({ "code": -32600, "message": "app_signature_mismatch" })
     );
 
-    // The wallet's session shows the proposal's app_metadata, and none of
-    // the app's own identity.
+    // The wallet's session shows the proposal's identity (none: it came
+    // without a statement), and none of the app's own.
     let session = wallet.sessions().await.remove(0);
-    assert_eq!(session.wallet_metadata, None);
-    assert_eq!(session.dapp_metadata.unwrap().description, "");
-    assert_eq!(session.app_metadata, Some(AppMetadata::default()));
+    assert_eq!(identity(&session.peer_metadata), no_identity());
+    assert_eq!(
+        session.peer_metadata.redirect.and_then(|r| r.native).as_deref(),
+        Some("app://")
+    );
+    // The app sees the wallet's metadata as the wallet sent it.
     let app_session = app.sessions().await.remove(0);
-    assert_eq!(app_session.dapp_metadata, None);
-    assert!(app_session.wallet_metadata.is_some());
+    assert_eq!(app_session.peer_metadata.name, "Self-asserted name");
 }
 
 #[tokio::test]
@@ -718,13 +741,19 @@ impl Connected {
         let app_signature = iss.map_or(Value::Null, |iss| {
             json!(jwt_by(iss, &hash_b64u(signed.request.as_bytes())))
         });
+        // A signed request comes with WalletConnect's statement for its
+        // domain.
+        let relay_md = iss.map_or(
+            json!({}),
+            |iss| json!({ "statement": statement_for(iss) }),
+        );
         self.wallet
             .inner
             .handle_events(vec![json!({
                 "type": "message.received",
                 "connectionId": CONNECTION_ID,
                 "message": sent["message"],
-                "appMetadata": with_signature(&app_signature, json!({})),
+                "appMetadata": with_signature(&app_signature, relay_md),
             })])
             .await
             .unwrap();
@@ -825,7 +854,7 @@ async fn an_unsigned_session_is_pinned_by_its_first_signed_request() {
     let c = Connected::new(false).await;
     assert_eq!(c.pin(), None);
     let session = c.wallet.sessions().await.remove(0);
-    assert_eq!(session.app_metadata, Some(AppMetadata::default()));
+    assert_eq!(identity(&session.peer_metadata), no_identity());
 
     // Before any signature: unsigned requests are shown, unverified.
     let first = c.request(1, None).await;
@@ -837,6 +866,9 @@ async fn an_unsigned_session_is_pinned_by_its_first_signed_request() {
     assert_eq!(c.shown(), vec![first, signed]);
     assert_eq!(c.pin().as_deref(), Some("app.example"));
     assert_eq!(c.stored_pin().await.as_deref(), Some("app.example"));
+    // The session now shows the identity of the request that pinned it.
+    let session = c.wallet.sessions().await.remove(0);
+    assert_eq!(identity(&session.peer_metadata), shown_by_statement());
 
     // From then on, unsigned or another domain is dropped.
     c.request(3, None).await;
