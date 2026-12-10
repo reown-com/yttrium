@@ -1,4 +1,5 @@
 use {
+    super::verify::AppIdentity,
     serde::{Deserialize, Serialize},
     serde_json::Value,
 };
@@ -62,6 +63,41 @@ pub struct Metadata {
     pub url: String,
     #[serde(default)]
     pub icons: Vec<String>,
+    /// Deep links back to the app, as v2's `redirect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect: Option<Redirect>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct Redirect {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub universal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_mode: Option<bool>,
+}
+
+impl Metadata {
+    /// The app's metadata as a wallet sees it: `name`, `url` and `icons` from
+    /// the identity WalletConnect vouches for ([`AppIdentity`]), never from
+    /// what the app claimed; empty without one. `description` and `redirect`
+    /// stay the app's own.
+    pub fn with_identity(&self, identity: &AppIdentity) -> Metadata {
+        Metadata {
+            name: identity.name.clone().unwrap_or_default(),
+            description: self.description.clone(),
+            url: identity
+                .domain
+                .as_ref()
+                .map(|d| format!("https://{d}"))
+                .unwrap_or_default(),
+            icons: identity.icon.iter().cloned().collect(),
+            redirect: self.redirect.clone(),
+        }
+    }
 }
 
 pub mod tags {
@@ -191,6 +227,10 @@ pub enum RelayEvent {
         #[serde(rename = "connectionId")]
         connection_id: String,
         message: WireMessage,
+        /// The Relay's view of the app, with the sender's App Signature as
+        /// `appSignature`; see `verify::RelayAppMetadata`.
+        #[serde(default, rename = "appMetadata")]
+        relay_app_metadata: Option<Value>,
     },
     #[serde(rename = "connection.established")]
     ConnectionEstablished {
@@ -245,3 +285,55 @@ impl Default for PollConfig {
 
 /// A JSON-RPC 2.0 object, kept as a value so unknown fields survive.
 pub type JsonRpc = Value;
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    fn claimed() -> Metadata {
+        Metadata {
+            name: "Bank".into(),
+            description: "d".into(),
+            url: "https://bank.example".into(),
+            icons: vec!["https://bank.example/i.png".into()],
+            redirect: Some(Redirect {
+                native: Some("app://".into()),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn the_identity_replaces_what_the_app_claimed() {
+        let m = claimed().with_identity(&AppIdentity {
+            domain: Some("app.example.com".into()),
+            name: Some("App".into()),
+            icon: Some("https://i".into()),
+            is_scam: false,
+        });
+        assert_eq!(m.name, "App");
+        assert_eq!(m.url, "https://app.example.com");
+        assert_eq!(m.icons, vec!["https://i".to_string()]);
+        // The app's own description and redirect stay.
+        assert_eq!(m.description, "d");
+        assert_eq!(m.redirect, claimed().redirect);
+    }
+
+    #[test]
+    fn without_an_identity_name_url_and_icons_are_empty() {
+        let m = claimed().with_identity(&AppIdentity::default());
+        assert_eq!((m.name.as_str(), m.url.as_str()), ("", ""));
+        assert!(m.icons.is_empty());
+        assert_eq!(m.description, "d");
+        // Domain verified only: the url, no name or icon.
+        let m = claimed().with_identity(&AppIdentity {
+            domain: Some("app.example.com".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            (m.name.as_str(), m.url.as_str()),
+            ("", "https://app.example.com")
+        );
+        assert!(m.icons.is_empty());
+    }
+}

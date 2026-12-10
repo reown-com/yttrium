@@ -25,6 +25,24 @@ pub mod methods {
     pub const SESSION_DELETE: &str = "wc_sessionDelete";
     pub const SESSION_PING: &str = "wc_sessionPing";
     pub const SESSION_SETTLE: &str = "wc_sessionSettle";
+    pub const SESSION_AUTHENTICATE: &str = "wc_sessionAuthenticate";
+
+    /// The envelope tag a request for `method` is published with, per the
+    /// Sign v2 tag table. `None` for a method outside it.
+    pub fn request_tag(method: &str) -> Option<u32> {
+        Some(match method {
+            SESSION_PROPOSE => 1100,
+            SESSION_SETTLE => 1102,
+            SESSION_UPDATE => 1104,
+            SESSION_EXTEND => 1106,
+            SESSION_REQUEST => 1108,
+            SESSION_EVENT => 1110,
+            SESSION_DELETE => 1112,
+            SESSION_PING => 1114,
+            SESSION_AUTHENTICATE => 1116,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

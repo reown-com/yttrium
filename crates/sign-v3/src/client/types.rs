@@ -1,6 +1,8 @@
 use {
-    crate::protocol::types::{
-        DappIntent, Metadata, Mode, PeerRequirement, Role,
+    crate::protocol::{
+        statement::StatementJwk,
+        types::{DappIntent, Metadata, Mode, PeerRequirement, Role},
+        verify::VerifyContext,
     },
     serde::{Deserialize, Serialize},
     std::collections::HashMap,
@@ -29,6 +31,36 @@ pub struct SignConfig {
     /// Override of `FIRST_LINE_TIMEOUT` (10 s), for tests.
     #[serde(default)]
     pub first_line_timeout_ms: Option<u64>,
+    /// Verify v4, wallet: the identity statement keys to trust, by `kid`,
+    /// replacing the built-in list (crate::protocol::statement), for local
+    /// development and tests.
+    #[serde(default)]
+    pub statement_keys: Option<HashMap<String, StatementJwk>>,
+    /// What to do with a request that comes under another method's tag
+    /// (e.g. a `wc_sessionRequest` sent as an event). Defaults to `observe`.
+    #[serde(default)]
+    pub tag_check: TagCheck,
+}
+
+/// The check that a received request came under its method's tag. The
+/// Relay can't read a sealed method, so it decides from the tag whether a
+/// message must carry an App Signature: a request under another tag could
+/// dodge that.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(rename_all = "lowercase")]
+pub enum TagCheck {
+    /// No check.
+    Off,
+    /// Report a mismatch (the `tag_mismatch` event and a debug log), and
+    /// handle the request as usual.
+    #[default]
+    Observe,
+    /// Report a mismatch, drop the request and answer it with a
+    /// `tag_mismatch` error.
+    Enforce,
 }
 
 fn default_prefix() -> String {
@@ -169,6 +201,9 @@ pub struct Session {
     pub role: Role,
     pub version: u32,
     pub namespaces: Namespaces,
+    /// The peer's metadata. Wallet side, the app's `name`, `url` and `icons`
+    /// are what WalletConnect vouches for, never what the app claimed: see
+    /// [`SessionProposal::metadata`].
     pub peer_metadata: Metadata,
     pub dapp_mode: Mode,
     pub wallet_mode: Mode,
@@ -184,12 +219,21 @@ pub struct SessionProposal {
     /// The proposal's JSON-RPC id, for v2-style numeric proposal ids.
     pub proposal_id: i64,
     pub params: ProposalParams,
+    /// The app's metadata. Verify v4: `name`, `url` and `icons` come only
+    /// from the identity WalletConnect vouches for (its signed statement,
+    /// once the SDK checked it and the app's signature): `url` is
+    /// `https://` and the verified domain. Without one they are empty.
+    /// `description` and `redirect` are the app's own.
     pub metadata: Metadata,
     pub intent: DappIntent,
     pub versions: Vec<u32>,
     pub version: u32,
     pub sealable: bool,
     pub expires_at: u64,
+    /// Deprecated: will be removed in a future release. Filled from Verify
+    /// v4, see [`VerifyContext`].
+    #[serde(default)]
+    pub verify_context: VerifyContext,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +245,8 @@ pub struct ConnectResult {
 }
 
 /// Events delivered to the host's listener.
+// Boxing the proposal would leave the uniffi bindings without a record type.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(
@@ -234,6 +280,9 @@ pub enum SignEvent {
         topic: String,
         chain_id: String,
         request: RpcRequest,
+        /// Deprecated: will be removed in a future release. Filled from
+        /// Verify v4 for this request, see [`VerifyContext`].
+        verify_context: VerifyContext,
     },
     /// A response with no pending call, e.g. after a restart, with the stored request it answers.
     SessionResponse {
@@ -274,6 +323,61 @@ pub enum SignEvent {
     },
     MessageInvalid {
         topic: String,
+        reason: String,
+    },
+    /// Verify v4: a message whose App Signature is for another message (its
+    /// `sub` differs). It was dropped; a request was answered with an
+    /// error. `id` and `method` are the message's JSON-RPC id and method.
+    AppSignatureMismatch {
+        topic: String,
+        id: Option<i64>,
+        method: Option<String>,
+    },
+    /// Verify v4, wallet: an unsigned request on a session pinned to
+    /// `domain`, the first domain that signed on it. It was dropped and
+    /// answered with an `app_signature_required` error.
+    AppSignatureRequired {
+        topic: String,
+        id: Option<i64>,
+        method: Option<String>,
+        domain: String,
+    },
+    /// Verify v4, wallet: a request signed by `signed_by` on a session pinned
+    /// to another `domain`. It was dropped and answered with an
+    /// `app_signature_domain_changed` error.
+    AppSignatureDomainChanged {
+        topic: String,
+        id: Option<i64>,
+        method: Option<String>,
+        domain: String,
+        signed_by: String,
+    },
+    /// Verify v4, wallet: a signed message or proposal whose identity
+    /// statement didn't check out (`reason`: `statement_missing`,
+    /// `statement_malformed`, `statement_unknown_key`,
+    /// `statement_bad_signature`, `statement_expired`,
+    /// `statement_domain_mismatch` or `statement_app_key_mismatch`). It was
+    /// delivered without the identity (empty `name`, `url`, `icons`). `domain` is
+    /// the App Signature's `iss`.
+    AppStatementInvalid {
+        topic: String,
+        id: Option<i64>,
+        method: Option<String>,
+        domain: Option<String>,
+        reason: String,
+    },
+    /// A request whose message tag isn't its method's tag (`expected_tag`),
+    /// e.g. a `wc_sessionRequest` sent as an event. The Relay decides from
+    /// the tag whether a message must be signed, so it could dodge that.
+    /// With `tag_check` `enforce` it was dropped and answered with a
+    /// `tag_mismatch` error; with `observe` it's handled as usual. Never
+    /// sent with `off`. `reason` is always `tag_mismatch`.
+    TagMismatch {
+        topic: String,
+        id: Option<i64>,
+        method: Option<String>,
+        tag: u32,
+        expected_tag: u32,
         reason: String,
     },
     CursorExpired,
@@ -354,6 +458,7 @@ mod json_shape_tests {
                 method: "personal_sign".into(),
                 params: r#"["0xdead","0xabc"]"#.into(),
             },
+            verify_context: VerifyContext::default(),
         };
         assert_eq!(
             serde_json::to_value(&e).unwrap(),
@@ -362,7 +467,8 @@ mod json_shape_tests {
                 "id": 7,
                 "topic": "c_1",
                 "chainId": "eip155:1",
-                "request": { "method": "personal_sign", "params": ["0xdead", "0xabc"] }
+                "request": { "method": "personal_sign", "params": ["0xdead", "0xabc"] },
+                "verifyContext": { "validation": "UNKNOWN", "isScam": false }
             })
         );
         let r = SignEvent::SessionResponse {
