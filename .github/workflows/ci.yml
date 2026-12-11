@@ -6,6 +6,10 @@ on:
     branches:
       - main
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: write # Needed for Flutter CI which auto-updates bindings
 
@@ -34,6 +38,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: extractions/setup-just@v2
       - run: just clippy
       - run: cargo build -p yttrium --features=wasm --lib --target wasm32-unknown-unknown
@@ -58,6 +63,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: rustup toolchain install nightly -c rustfmt
       - run: rustup target add wasm32-unknown-unknown
       - uses: extractions/setup-just@v2
@@ -96,6 +102,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: extractions/setup-just@v2
       - run: just clippy
       - run: cargo build -p yttrium --features=wasm --lib --target wasm32-unknown-unknown
@@ -120,6 +127,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: rustup toolchain install nightly -c rustfmt
       - run: rustup target add wasm32-unknown-unknown
       - uses: extractions/setup-just@v2
@@ -138,8 +146,60 @@ jobs:
         with:
           action: cleanup
 
+  build_xcframework:
+    name: Swift XCFramework - ${{ matrix.variant }}
+    runs-on: macos-15-xlarge
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - core
+          - utils
+        include:
+          - variant: core
+            make_target: build-xcframework
+            xcframework_dir: target/ios
+            swift_sources: platforms/swift/Sources/Yttrium
+          - variant: utils
+            make_target: build-utils-xcframework
+            xcframework_dir: target/ios-utils
+            swift_sources: platforms/swift/Sources/YttriumUtils
+    env:
+      # Device slice only: the Swift build below targets generic/platform=iOS.
+      # No LTO: the release workflows build with full LTO.
+      XCFRAMEWORK_DEVICE_ONLY: "1"
+      XCFRAMEWORK_PROFILE: xcframework-ci
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/free-disk-space
+        with:
+          runner-type: macos
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: swift-${{ matrix.variant }}-${{ hashFiles('scripts/build-xcframework.sh', 'scripts/build-utils-xcframework.sh') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Must match the Xcode in release-swift.yml: build with the oldest
+      # supported Xcode, then build_swift_and_test checks old and current Xcode
+      - name: Select Xcode 16.4
+        run: sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+
+      - run: make ${{ matrix.make_target }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: swift-xcframework-${{ matrix.variant }}
+          # Two paths so the artifact keeps repo-relative paths
+          path: |
+            ${{ matrix.xcframework_dir }}/
+            ${{ matrix.swift_sources }}/yttrium.swift
+          if-no-files-found: error
+          retention-days: 1
+
   build_swift_and_test:
     name: Swift Package - Xcode ${{ matrix.xcode }}
+    needs: build_xcframework
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -152,27 +212,21 @@ jobs:
         include:
           - xcode: "16.4"
             runner: macos-15-xlarge
+            utils: false
           - xcode: "26.6"
             runner: macos-26-xlarge
+            utils: true
     steps:
       - uses: actions/checkout@v6
-        with:
-          submodules: recursive
       - uses: ./.github/actions/free-disk-space
         with:
           runner-type: macos
-      - name: Run sccache-cache
-        uses: mozilla-actions/sccache-action@v0.0.9
-      - run: rustup update ${{ env.RUST_MSRV }} && rustup default ${{ env.RUST_MSRV }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v7
         with:
-          cache-on-failure: true
+          pattern: swift-xcframework-${{ matrix.utils && '*' || 'core' }}
+          merge-multiple: true
       - name: Select Xcode ${{ matrix.xcode }}
         run: sudo xcode-select -s /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
-
-      # Build bindings
-      - run: make build-xcframework
-      - run: make build-utils-xcframework
 
       # Test that it compiles
       - name: Build ${{ matrix.config }}
@@ -180,26 +234,28 @@ jobs:
 
       # YttriumUtils is not in the published Package.swift; compile it from the local manifest
       - name: Build YttriumUtils ${{ matrix.config }}
+        if: matrix.utils
         run: make CONFIG=${{ matrix.config }} build-swift-utils-apple-platforms
 
   build-kotlin-variant:
     runs-on: [self-hosted, aws-ecs-16cpu-64mem-40disk-60m]
     timeout-minutes: 60
+    env:
+      # arm64 only and no LTO: CI checks that it builds and that Gradle
+      # assembles the AARs. The release workflows build every ABI with LTO.
+      KOTLIN_PROFILE: kotlin-ci
     strategy:
       fail-fast: false
       matrix:
         variant:
           - name: yttrium
             features: "android,erc6492_client,pay,uniffi/cli"
-            profile: uniffi-release-kotlin
             lib_suffix: ""
           - name: yttrium-utils
             features: "android,chain_abstraction_client,solana,stacks,sui,ton,tron,eip155,uniffi/cli"
-            profile: uniffi-release-kotlin
             lib_suffix: "_utils"
           - name: yttrium-wcpay
             features: "android,pay,uniffi/cli"
-            profile: uniffi-release-kotlin-wcpay
             lib_suffix: "_wcpay"
 
     steps:
@@ -214,11 +270,11 @@ jobs:
         with:
           ndk-version: r27c
 
-      - name: Install Rust toolchain with all Android targets
+      - name: Install Rust toolchain with the Android arm64 target
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain ${{ env.RUST_MSRV }}
           source "$HOME/.cargo/env"
-          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          rustup target add aarch64-linux-android
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
       - name: Install cargo-ndk (cached)
@@ -229,20 +285,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: kotlin-${{ matrix.variant.name }}
 
       - name: Build ${{ matrix.variant.name }} native libraries
         run: |
-          cargo ndk -t armv7-linux-androideabi -t aarch64-linux-android -t x86_64-linux-android build \
-            --profile="${{ matrix.variant.profile }}" \
+          cargo ndk -t aarch64-linux-android build \
+            --profile="$KOTLIN_PROFILE" \
             --no-default-features \
             --features="${{ matrix.variant.features }}" \
             -p kotlin-ffi
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections"
-          CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections"
-          CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections"
 
       - name: Generate Kotlin bindings
         run: |
@@ -251,22 +306,18 @@ jobs:
             --features="${{ matrix.variant.features }}" \
             -p kotlin-ffi \
             --bin uniffi-bindgen generate \
-            --library "target/aarch64-linux-android/${{ matrix.variant.profile }}/libuniffi_yttrium.so" \
+            --library "target/aarch64-linux-android/$KOTLIN_PROFILE/libuniffi_yttrium.so" \
             --language kotlin \
             --out-dir bindings
 
       - name: Strip and prepare artifacts
         run: |
           STRIP="${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
-          mkdir -p artifacts/arm64-v8a artifacts/armeabi-v7a artifacts/x86_64 artifacts/kotlin
-          
-          for pair in "aarch64-linux-android:arm64-v8a" "armv7-linux-androideabi:armeabi-v7a" "x86_64-linux-android:x86_64"; do
-            target="${pair%%:*}"
-            abi="${pair##*:}"
-            src="target/${target}/${{ matrix.variant.profile }}/libuniffi_yttrium.so"
-            "$STRIP" --strip-all "$src"
-            cp "$src" "artifacts/${abi}/libuniffi_yttrium${{ matrix.variant.lib_suffix }}.so"
-          done
+          mkdir -p artifacts/arm64-v8a artifacts/kotlin
+
+          src="target/aarch64-linux-android/$KOTLIN_PROFILE/libuniffi_yttrium.so"
+          "$STRIP" --strip-all "$src"
+          cp "$src" "artifacts/arm64-v8a/libuniffi_yttrium${{ matrix.variant.lib_suffix }}.so"
           
           cp bindings/uniffi/uniffi_yttrium/uniffi_yttrium.kt artifacts/kotlin/
           cp bindings/uniffi/yttrium/yttrium.kt artifacts/kotlin/
@@ -320,18 +371,14 @@ jobs:
           GEN="crates/kotlin-ffi/android/build/generated"
           
           # yttrium variant
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            mkdir -p "$GEN/yttrium/jniLibs/$abi"
-            cp "artifacts/yttrium/$abi/libuniffi_yttrium.so" "$GEN/yttrium/jniLibs/$abi/"
-          done
+          mkdir -p "$GEN/yttrium/jniLibs/arm64-v8a"
+          cp "artifacts/yttrium/arm64-v8a/libuniffi_yttrium.so" "$GEN/yttrium/jniLibs/arm64-v8a/"
           mkdir -p "$GEN/yttrium/kotlin/com/reown/yttrium"
           cp artifacts/yttrium/kotlin/*.kt "$GEN/yttrium/kotlin/com/reown/yttrium/"
           
           # yttrium-utils variant (with package renaming)
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            mkdir -p "$GEN/utils/jniLibs/$abi"
-            cp "artifacts/yttrium-utils/$abi/libuniffi_yttrium_utils.so" "$GEN/utils/jniLibs/$abi/"
-          done
+          mkdir -p "$GEN/utils/jniLibs/arm64-v8a"
+          cp "artifacts/yttrium-utils/arm64-v8a/libuniffi_yttrium_utils.so" "$GEN/utils/jniLibs/arm64-v8a/"
           mkdir -p "$GEN/utils/kotlin/com/reown/yttrium"
           cp artifacts/yttrium-utils/kotlin/*.kt "$GEN/utils/kotlin/com/reown/yttrium/"
           # Rename packages (same approach as release-kotlin-all.yml)
@@ -346,10 +393,8 @@ jobs:
           ' {} \;
           
           # yttrium-wcpay variant (with package renaming)
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            mkdir -p "$GEN/wcpay/jniLibs/$abi"
-            cp "artifacts/yttrium-wcpay/$abi/libuniffi_yttrium_wcpay.so" "$GEN/wcpay/jniLibs/$abi/"
-          done
+          mkdir -p "$GEN/wcpay/jniLibs/arm64-v8a"
+          cp "artifacts/yttrium-wcpay/arm64-v8a/libuniffi_yttrium_wcpay.so" "$GEN/wcpay/jniLibs/arm64-v8a/"
           mkdir -p "$GEN/wcpay/kotlin/com/reown/yttrium"
           cp artifacts/yttrium-wcpay/kotlin/*.kt "$GEN/wcpay/kotlin/com/reown/yttrium/"
           # Rename packages (same approach as release-kotlin-all.yml)
