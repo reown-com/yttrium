@@ -6,6 +6,10 @@ on:
     branches:
       - main
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: write # Needed for Flutter CI which auto-updates bindings
 
@@ -34,6 +38,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: extractions/setup-just@v2
       - run: just clippy
       - run: cargo build -p yttrium --features=wasm --lib --target wasm32-unknown-unknown
@@ -58,6 +63,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: rustup toolchain install nightly -c rustfmt
       - run: rustup target add wasm32-unknown-unknown
       - uses: extractions/setup-just@v2
@@ -96,6 +102,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: extractions/setup-just@v2
       - run: just clippy
       - run: cargo build -p yttrium --features=wasm --lib --target wasm32-unknown-unknown
@@ -120,6 +127,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: rustup toolchain install nightly -c rustfmt
       - run: rustup target add wasm32-unknown-unknown
       - uses: extractions/setup-just@v2
@@ -138,8 +146,60 @@ jobs:
         with:
           action: cleanup
 
+  build_xcframework:
+    name: Swift XCFramework - ${{ matrix.variant }}
+    runs-on: macos-15-xlarge
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - core
+          - utils
+        include:
+          - variant: core
+            make_target: build-xcframework
+            xcframework_dir: target/ios
+            swift_sources: platforms/swift/Sources/Yttrium
+          - variant: utils
+            make_target: build-utils-xcframework
+            xcframework_dir: target/ios-utils
+            swift_sources: platforms/swift/Sources/YttriumUtils
+    env:
+      # Device slice only: the Swift build below targets generic/platform=iOS.
+      # No LTO: the release workflows build with full LTO.
+      XCFRAMEWORK_DEVICE_ONLY: "1"
+      XCFRAMEWORK_PROFILE: xcframework-ci
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/free-disk-space
+        with:
+          runner-type: macos
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: swift-${{ matrix.variant }}-${{ hashFiles('scripts/build-xcframework.sh', 'scripts/build-utils-xcframework.sh') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Must match the Xcode in release-swift.yml: build with the oldest
+      # supported Xcode, then build_swift_and_test checks old and current Xcode
+      - name: Select Xcode 16.4
+        run: sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+
+      - run: make ${{ matrix.make_target }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: swift-xcframework-${{ matrix.variant }}
+          # Two paths so the artifact keeps repo-relative paths
+          path: |
+            ${{ matrix.xcframework_dir }}/
+            ${{ matrix.swift_sources }}/yttrium.swift
+          if-no-files-found: error
+          retention-days: 1
+
   build_swift_and_test:
     name: Swift Package - Xcode ${{ matrix.xcode }}
+    needs: build_xcframework
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -152,27 +212,21 @@ jobs:
         include:
           - xcode: "16.4"
             runner: macos-15-xlarge
+            utils: false
           - xcode: "26.6"
             runner: macos-26-xlarge
+            utils: true
     steps:
       - uses: actions/checkout@v6
-        with:
-          submodules: recursive
       - uses: ./.github/actions/free-disk-space
         with:
           runner-type: macos
-      - name: Run sccache-cache
-        uses: mozilla-actions/sccache-action@v0.0.9
-      - run: rustup update ${{ env.RUST_MSRV }} && rustup default ${{ env.RUST_MSRV }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v7
         with:
-          cache-on-failure: true
+          pattern: swift-xcframework-${{ matrix.utils && '*' || 'core' }}
+          merge-multiple: true
       - name: Select Xcode ${{ matrix.xcode }}
         run: sudo xcode-select -s /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
-
-      # Build bindings
-      - run: make build-xcframework
-      - run: make build-utils-xcframework
 
       # Test that it compiles
       - name: Build ${{ matrix.config }}
@@ -180,6 +234,7 @@ jobs:
 
       # YttriumUtils is not in the published Package.swift; compile it from the local manifest
       - name: Build YttriumUtils ${{ matrix.config }}
+        if: matrix.utils
         run: make CONFIG=${{ matrix.config }} build-swift-utils-apple-platforms
 
   build-kotlin-variant:
@@ -229,6 +284,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: kotlin-${{ matrix.variant.name }}
 
       - name: Build ${{ matrix.variant.name }} native libraries
