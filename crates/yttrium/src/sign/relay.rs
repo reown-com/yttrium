@@ -3,6 +3,7 @@ use {
         sign::{
             client::MaybeVerifiedRequest,
             client_errors::RequestError,
+            client_types::TagCheck,
             incoming::HandleError,
             priority_future::PriorityReceiver,
             protocol_types::{
@@ -878,6 +879,7 @@ pub async fn connect_loop_state_machine(
     mut online_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
     cleanup_rx: tokio_util::sync::CancellationToken,
     probe_group: Option<String>,
+    tag_check: TagCheck,
 ) {
     let (irn_subscription_ack_tx, mut irn_subscription_ack_rx) =
         tokio::sync::mpsc::unbounded_channel();
@@ -909,6 +911,7 @@ pub async fn connect_loop_state_machine(
                     session_request_tx,
                     priority_request_tx.clone(),
                     probe_group.clone(),
+                    tag_check,
                 )
                 .await;
                 // TODO relay only listens for these types of ACKs for 4s. We should handle longer processing times e.g. via batchFetch in-case of long network latency or other factors

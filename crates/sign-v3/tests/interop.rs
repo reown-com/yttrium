@@ -111,7 +111,8 @@ async fn ts_dapp_pairs_with_rust_wallet() {
     auto_respond(&w, json!("0xrust"));
     let uri = next_with(&dp, "uri")["uri"].as_str().unwrap().to_string();
     let p = w.client.pair(uri).await.unwrap();
-    assert_eq!(p.metadata.name, "ts-dapp");
+    // An unsigned app: no verified name, and never its own.
+    assert_eq!(p.metadata.name, "");
     let s = w.client.approve(p.id, common::approved(), None).await.unwrap();
     let connected = next_with(&dp, "connected");
     assert_eq!(connected["connected"], s.topic);

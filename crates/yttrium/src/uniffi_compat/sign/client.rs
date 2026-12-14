@@ -99,6 +99,17 @@ impl SignClient {
         client.start();
     }
 
+    /// What to do with a relay-delivered request that came under another
+    /// method's tag: `Off`, `Observe` (the default: log it and handle it as
+    /// usual) or `Enforce` (drop it). Call before `start()`.
+    pub async fn set_tag_check(
+        &self,
+        tag_check: crate::sign::client_types::TagCheck,
+    ) {
+        let mut client = self.client.lock().await;
+        client.set_tag_check(tag_check);
+    }
+
     pub fn generate_key(&self) -> Vec<u8> {
         generate_client_id_key().to_vec()
     }

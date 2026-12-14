@@ -7,3 +7,5 @@ async fn test_sign() {
 
     test_sign_impl().await.unwrap();
 }
+
+mod tag_check;

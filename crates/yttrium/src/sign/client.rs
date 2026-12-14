@@ -7,7 +7,7 @@ use {
         },
         client_types::{
             ConnectParams, ConnectResult, PairingInfo, RejectionReason,
-            Session, SessionProposal, TransportType,
+            Session, SessionProposal, TagCheck, TransportType,
         },
         envelope_type0::decrypt_type0_envelope_with_hashes,
         pairing_uri,
@@ -81,6 +81,7 @@ pub struct Client {
     pending_request_rx: Option<RpcRequestReceiver>,
     pending_online_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
     probe_group: Option<String>,
+    tag_check: TagCheck,
 }
 
 // Deduplication: does deduplication happen at the irn_subscription layer (like current SDKs) or do we do it for each action e.g. update, event, etc. (remember layered state and stateless architecture)
@@ -170,6 +171,7 @@ impl Client {
                 pending_request_rx: Some(request_rx),
                 pending_online_rx: Some(online_rx),
                 probe_group: None,
+                tag_check: TagCheck::default(),
             },
             rx,
         )
@@ -177,6 +179,13 @@ impl Client {
 
     pub fn set_probe_group(&mut self, probe_group: String) {
         self.probe_group = Some(probe_group);
+    }
+
+    /// What to do with a relay-delivered request that came under another
+    /// method's tag: `Off`, `Observe` (the default: log it and handle it as
+    /// usual) or `Enforce` (drop it). Takes effect on the next `start()`.
+    pub fn set_tag_check(&mut self, tag_check: TagCheck) {
+        self.tag_check = tag_check;
     }
 
     #[tracing::instrument(skip_all, fields(group = self.probe_group.clone()))]
@@ -206,6 +215,7 @@ impl Client {
                     online_rx,
                     cleanup_rx,
                     self.probe_group.clone(),
+                    self.tag_check,
                 ),
             );
         }

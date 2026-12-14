@@ -47,6 +47,25 @@ pub struct Session {
     pub transport_type: Option<TransportType>,
 }
 
+/// The check that a relay-delivered request came under its method's request
+/// tag (`wc_sessionRequest` under 1108, and so on). The Relay can't read the
+/// encrypted method, so it decides from the tag whether a message must carry
+/// an App Signature: a request under another tag could dodge that.
+#[derive(
+    Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq,
+)]
+#[cfg_attr(feature = "uniffi", derive(uniffi_macros::Enum))]
+#[serde(rename_all = "lowercase")]
+pub enum TagCheck {
+    /// No check.
+    Off,
+    /// Log a mismatch (debug) and handle the request as usual.
+    #[default]
+    Observe,
+    /// Log a mismatch (warn) and drop the request.
+    Enforce,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[cfg_attr(feature = "uniffi", derive(uniffi_macros::Enum))]
 pub enum TransportType {
