@@ -149,6 +149,7 @@ jobs:
   build_xcframework:
     name: Swift XCFramework - ${{ matrix.variant }}
     runs-on: macos-15-xlarge
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -178,7 +179,8 @@ jobs:
           runner-type: macos
       - uses: Swatinem/rust-cache@v2
         with:
-          key: swift-${{ matrix.variant }}-${{ hashFiles('scripts/build-xcframework.sh', 'scripts/build-utils-xcframework.sh') }}
+          key: swift-${{ matrix.variant }}-${{ hashFiles(format('scripts/{0}.sh', matrix.make_target)) }}
+          cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Must match the Xcode in release-swift.yml: build with the oldest
       # supported Xcode, then build_swift_and_test checks old and current Xcode
@@ -201,6 +203,7 @@ jobs:
     name: Swift Package - Xcode ${{ matrix.xcode }}
     needs: build_xcframework
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

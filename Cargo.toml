@@ -164,7 +164,8 @@ inherits = "profile11"
 [profile.uniffi-release-kotlin-wcpay]
 inherits = "profile11-wcpay"
 
-# PR CI only: same as the Kotlin release profiles but without LTO
+# ci.yml only (PRs and main): same as the Kotlin release profiles but without
+# LTO
 [profile.kotlin-ci]
 inherits = "profile11"
 lto = false
@@ -185,8 +186,8 @@ lto = true
 strip = true
 panic = "abort"
 
-# PR CI only: same as xcframework-release but without LTO, to check that the
-# XCFrameworks build and link without the long LTO step
+# ci.yml only (PRs and main): same as xcframework-release but without LTO, to
+# check that the XCFrameworks build and link without the long LTO step
 [profile.xcframework-ci]
 inherits = "xcframework-release"
 lto = false
