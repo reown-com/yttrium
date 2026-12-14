@@ -230,8 +230,8 @@ pub struct SessionProposal {
     pub version: u32,
     pub sealable: bool,
     pub expires_at: u64,
-    /// Deprecated: will be removed in a future release. Filled from Verify
-    /// v4, see [`VerifyContext`].
+    /// What Verify says about the app (`isScam`, `isSimilarTo`), filled from
+    /// Verify v4, see [`VerifyContext`].
     #[serde(default)]
     pub verify_context: VerifyContext,
 }
@@ -280,8 +280,8 @@ pub enum SignEvent {
         topic: String,
         chain_id: String,
         request: RpcRequest,
-        /// Deprecated: will be removed in a future release. Filled from
-        /// Verify v4 for this request, see [`VerifyContext`].
+        /// What Verify says about the app (`isScam`, `isSimilarTo`), filled
+        /// from Verify v4 for this request, see [`VerifyContext`].
         verify_context: VerifyContext,
     },
     /// A response with no pending call, e.g. after a restart, with the stored request it answers.

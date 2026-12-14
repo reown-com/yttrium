@@ -320,13 +320,14 @@ async fn the_proposal_is_signed_and_the_wallet_checks_it() {
     let wallet = client(&relay, Default::default()).await;
     let p = wallet.pair(uri.clone()).await.unwrap();
     assert_eq!(identity(&p.metadata), shown_by_statement());
-    // The deprecated verify context, filled from the statement.
+    // The verify context, filled from the statement.
     assert_eq!(
         p.verify_context,
         crate::VerifyContext {
             origin: Some("https://app.example".into()),
             validation: crate::VerifyValidation::Valid,
             is_scam: false,
+            is_similar_to: None,
         }
     );
     // The app's own description and redirect stay.
@@ -397,19 +398,24 @@ async fn the_proposal_is_signed_and_the_wallet_checks_it() {
     *relay.fetch.lock().unwrap() = fetched(
         &create,
         Value::Null,
-        json!({ "origin": "https://app.example", "isScam": true }),
+        json!({ "origin": "https://app.example", "isScam": true, "isSimilarTo": "bank.example" }),
     );
     let wallet = client(&relay, Default::default()).await;
     let p = wallet.pair(uri).await.unwrap();
     assert_eq!(identity(&p.metadata), no_identity());
-    // Only the Relay's scam flag, in the deprecated verify context.
+    // Only the Relay's screening, in the verify context.
     assert_eq!(
         p.verify_context,
         crate::VerifyContext {
             origin: None,
             validation: crate::VerifyValidation::Unknown,
             is_scam: true,
+            is_similar_to: Some("bank.example".into()),
         }
+    );
+    assert_eq!(
+        serde_json::to_value(&p).unwrap()["verifyContext"],
+        json!({ "validation": "UNKNOWN", "isScam": true, "isSimilarTo": "bank.example" })
     );
 }
 

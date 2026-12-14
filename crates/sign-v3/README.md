@@ -144,11 +144,12 @@ Experimental. The app's backend signs each message it sends as a JWT, the `appSi
   - `description` and `redirect` are the app's own.
   - Each of the statement's `jwks` must have its RFC 7638 thumbprint as `kid`, else the statement is rejected; the JWT's `kid` must be the thumbprint of one of them, and only that key is tried: a JWT without `kid`, or whose `kid` is no listed key's thumbprint (the app's own name for the key included), gets no identity (`statement_app_key_mismatch`).
   - A session whose proposal was unsigned takes the identity of the request that pins it (below).
-  - The statement's other claims (`registrableDomain`, `organizationName`, `isVerified`) and the Relay's `isSimilarTo` aren't exposed.
-- **`verifyContext` (deprecated, to be removed in a future release)** is kept on `SessionProposal` and `session_request` so wallet code written against the Verify v2/v3 context keeps working, filled from Verify v4: `{ origin?, validation, isScam }`.
+  - The statement's other claims (`registrableDomain`, `organizationName`, `isVerified`) aren't exposed.
+- **`verifyContext`** on `SessionProposal` and `session_request` is how wallets read `isScam` and `isSimilarTo`, filled from Verify v4: `{ origin?, validation, isScam, isSimilarTo? }`.
   - `validation`: `VALID` when the statement established the app's domain, else `UNKNOWN`. Never `INVALID`: a message whose App Signature is for another message is dropped, never shown.
   - `origin`: `https://` and that verified domain; absent otherwise.
   - `isScam`: the statement's `isScam` or the Relay's own `isScam` flag (sent for unsigned apps when flagged).
+  - `isSimilarTo`: the domain the app looks like, when flagged as a look-alike: the Relay's `isSimilarTo`, else the statement's; absent otherwise.
 - **A mismatch drops the message.** `sub` doesn't match, or the JWT doesn't decode:
   - **a message:** the wallet never sees it. It gets an `app_signature_mismatch` event, `{ topic, id?, method? }`, and a request is answered with the JSON-RPC error `{ code: -32600, message: "app_signature_mismatch" }`;
   - **a proposal:** `pair` fails with `app_signature_mismatch`, the same event fires, and the connection is rejected. A v3 rejection has no reason for this, so it carries none.

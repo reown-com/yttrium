@@ -310,6 +310,7 @@ mod metadata_tests {
             name: Some("App".into()),
             icon: Some("https://i".into()),
             is_scam: false,
+            is_similar_to: None,
         });
         assert_eq!(m.name, "App");
         assert_eq!(m.url, "https://app.example.com");
