@@ -66,6 +66,15 @@ pub struct Metadata {
     /// Deep links back to the app, as v2's `redirect`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect: Option<Redirect>,
+    /// Wallet side: the reviewed legal name of the organization behind the
+    /// app, from WalletConnect's signed statement when Business verified
+    /// ([`Self::with_identity`]). Never what a peer claimed.
+    #[serde(
+        rename = "organizationName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub organization_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,9 +90,9 @@ pub struct Redirect {
 }
 
 impl Metadata {
-    /// The app's metadata as a wallet sees it: `name`, `url` and `icons` from
-    /// the identity WalletConnect vouches for ([`AppIdentity`]), never from
-    /// what the app claimed; empty without one. `description` and `redirect`
+    /// The app's metadata as a wallet sees it: `name`, `url`, `icons` and
+    /// `organization_name` from the identity WalletConnect vouches for
+    /// ([`AppIdentity`]), never from what the app claimed; empty without one. `description` and `redirect`
     /// stay the app's own.
     pub fn with_identity(&self, identity: &AppIdentity) -> Metadata {
         Metadata {
@@ -96,6 +105,7 @@ impl Metadata {
                 .unwrap_or_default(),
             icons: identity.icon.iter().cloned().collect(),
             redirect: self.redirect.clone(),
+            organization_name: identity.organization_name.clone(),
         }
     }
 }
@@ -300,6 +310,7 @@ mod metadata_tests {
                 native: Some("app://".into()),
                 ..Default::default()
             }),
+            organization_name: Some("Bank Inc.".into()),
         }
     }
 
@@ -308,6 +319,7 @@ mod metadata_tests {
         let m = claimed().with_identity(&AppIdentity {
             domain: Some("app.example.com".into()),
             name: Some("App".into()),
+            organization_name: Some("App Inc.".into()),
             icon: Some("https://i".into()),
             is_scam: false,
             is_similar_to: None,
@@ -315,6 +327,11 @@ mod metadata_tests {
         assert_eq!(m.name, "App");
         assert_eq!(m.url, "https://app.example.com");
         assert_eq!(m.icons, vec!["https://i".to_string()]);
+        assert_eq!(m.organization_name.as_deref(), Some("App Inc."));
+        assert_eq!(
+            serde_json::to_value(&m).unwrap()["organizationName"],
+            serde_json::json!("App Inc.")
+        );
         // The app's own description and redirect stay.
         assert_eq!(m.description, "d");
         assert_eq!(m.redirect, claimed().redirect);
@@ -325,6 +342,10 @@ mod metadata_tests {
         let m = claimed().with_identity(&AppIdentity::default());
         assert_eq!((m.name.as_str(), m.url.as_str()), ("", ""));
         assert!(m.icons.is_empty());
+        assert_eq!(m.organization_name, None);
+        assert!(
+            serde_json::to_value(&m).unwrap().get("organizationName").is_none()
+        );
         assert_eq!(m.description, "d");
         // Domain verified only: the url, no name or icon.
         let m = claimed().with_identity(&AppIdentity {

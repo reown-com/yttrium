@@ -127,12 +127,14 @@ pub struct AppIdentity {
     pub domain: Option<String>,
     /// Only when WalletConnect reviewed the app.
     pub name: Option<String>,
+    /// The organization's reviewed legal name: only when Business verified.
+    pub organization_name: Option<String>,
     /// Only when WalletConnect reviewed the app; hosted by WalletConnect.
     pub icon: Option<String>,
     /// Flagged as a scam, by the statement or the Relay.
     pub is_scam: bool,
     /// The domain the app looks like, when flagged as a look-alike: the
-    /// Relay's `isSimilarTo`, else the statement's.
+    /// statement's `isSimilarTo`, else the Relay's.
     pub is_similar_to: Option<String>,
 }
 
@@ -148,6 +150,7 @@ impl AppIdentity {
             },
             is_scam: self.is_scam,
             is_similar_to: self.is_similar_to.clone(),
+            organization_name: self.organization_name.clone(),
         }
     }
 }
@@ -160,7 +163,9 @@ impl AppIdentity {
 /// - `origin`: `https://` and that verified domain, else absent.
 /// - `is_scam`: the statement's or the Relay's scam flag.
 /// - `is_similar_to`: the domain the app looks like, when flagged as a
-///   look-alike: the Relay's `isSimilarTo`, else the statement's.
+///   look-alike: the statement's `isSimilarTo`, else the Relay's.
+/// - `organization_name`: the organization's reviewed legal name, from the
+///   statement, only when Business verified.
 ///
 /// The verified name, url and icons are also the app's metadata `name`,
 /// `url` and `icons`.
@@ -174,6 +179,8 @@ pub struct VerifyContext {
     pub is_scam: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_similar_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_name: Option<String>,
 }
 
 /// [`VerifyContext::validation`].
@@ -326,9 +333,11 @@ pub fn app_identity(
         AppIdentity {
             domain: ascii_domain(&st.domain),
             name: st.name,
+            // A business name stands for Business verified: never without.
+            organization_name: st.organization_name.filter(|_| st.is_verified),
             icon: st.icon,
             is_scam: st.is_scam || screening.is_scam,
-            is_similar_to: screening.is_similar_to.or(st.is_similar_to),
+            is_similar_to: st.is_similar_to.or(screening.is_similar_to),
         },
         None,
     ))
@@ -421,6 +430,7 @@ mod tests {
         AppIdentity {
             domain: Some(DOMAIN.into()),
             name: Some("App".into()),
+            organization_name: Some("App Inc.".into()),
             icon: Some("https://i".into()),
             is_scam: false,
             is_similar_to: None,
@@ -472,12 +482,53 @@ mod tests {
         c["isVerified"] = json!(false);
         c.as_object_mut().unwrap().remove("name");
         c.as_object_mut().unwrap().remove("icon");
+        c.as_object_mut().unwrap().remove("organizationName");
         let md =
             signed(&good_sig(), json!({ "statement": statement_with(&c) }));
         assert_eq!(
             check(&md, RPC).unwrap().0,
             AppIdentity { domain: Some(DOMAIN.into()), ..Default::default() }
         );
+    }
+
+    #[test]
+    fn organization_name_comes_from_the_verified_statement_only() {
+        // Business verified, with it: present, also in the verify context.
+        let md =
+            signed(&good_sig(), json!({ "statement": statement(DOMAIN, NOW) }));
+        let (v, _) = check(&md, RPC).unwrap();
+        assert_eq!(v.organization_name.as_deref(), Some("App Inc."));
+        assert_eq!(
+            serde_json::to_value(v.verify_context()).unwrap()["organizationName"],
+            json!("App Inc.")
+        );
+        // A statement without it: absent.
+        let mut c = testing::claims(DOMAIN, NOW);
+        c.as_object_mut().unwrap().remove("organizationName");
+        let md =
+            signed(&good_sig(), json!({ "statement": statement_with(&c) }));
+        let (v, _) = check(&md, RPC).unwrap();
+        assert_eq!(v.organization_name, None);
+        assert!(
+            serde_json::to_value(v.verify_context())
+                .unwrap()
+                .get("organizationName")
+                .is_none()
+        );
+        // Not Business verified: never, even if the statement carries it.
+        let mut c = testing::claims(DOMAIN, NOW);
+        c["isVerified"] = json!(false);
+        let md =
+            signed(&good_sig(), json!({ "statement": statement_with(&c) }));
+        assert_eq!(check(&md, RPC).unwrap().0.organization_name, None);
+        // The Relay's or the app's own: ignored, with or without a statement.
+        let md = signed(
+            &good_sig(),
+            json!({ "organizationName": "Bank Inc.", "statement": statement_with(&c) }),
+        );
+        assert_eq!(check(&md, RPC).unwrap().0.organization_name, None);
+        let md = json!({ "organizationName": "Bank Inc." });
+        assert_eq!(check(&md, RPC).unwrap().0.organization_name, None);
     }
 
     #[test]
@@ -501,8 +552,8 @@ mod tests {
     }
 
     #[test]
-    fn is_similar_to_comes_from_the_relay_else_the_statement() {
-        // The Relay's, on a verified app.
+    fn is_similar_to_comes_from_the_statement_else_the_relay() {
+        // The Relay's, on a verified app whose statement has none.
         let md = signed(
             &good_sig(),
             json!({ "isSimilarTo": "bank.example", "statement": statement(DOMAIN, NOW) }),
@@ -525,14 +576,14 @@ mod tests {
             v.verify_context().is_similar_to.as_deref(),
             Some("other-bank.example")
         );
-        // Both: the Relay's.
+        // Both: the statement's.
         let md = signed(
             &good_sig(),
             json!({ "isSimilarTo": "bank.example", "statement": statement_with(&c) }),
         );
         assert_eq!(
             check(&md, RPC).unwrap().0.is_similar_to.as_deref(),
-            Some("bank.example")
+            Some("other-bank.example")
         );
         // Neither: absent.
         let md =
@@ -549,6 +600,7 @@ mod tests {
                 validation: VerifyValidation::Valid,
                 is_scam: false,
                 is_similar_to: None,
+                organization_name: Some("App Inc.".into()),
             }
         );
         assert_eq!(
@@ -558,6 +610,7 @@ mod tests {
                 validation: VerifyValidation::Unknown,
                 is_scam: true,
                 is_similar_to: Some("bank.example".into()),
+                organization_name: None,
             }
         );
         // `isSimilarTo` is camelCase, and absent when unset.
@@ -567,7 +620,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(business_verified().verify_context()).unwrap(),
-            json!({ "origin": "https://app.example.com", "validation": "VALID", "isScam": false })
+            json!({ "origin": "https://app.example.com", "validation": "VALID", "isScam": false, "organizationName": "App Inc." })
         );
         assert_eq!(
             serde_json::to_value(AppIdentity::default().verify_context())

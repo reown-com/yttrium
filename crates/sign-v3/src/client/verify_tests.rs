@@ -231,6 +231,7 @@ async fn client_with(
                 native: Some("app://".into()),
                 ..Default::default()
             }),
+            organization_name: Some("Self-asserted Inc.".into()),
         },
         versions: vec![],
         require_dapp: None,
@@ -328,8 +329,11 @@ async fn the_proposal_is_signed_and_the_wallet_checks_it() {
             validation: crate::VerifyValidation::Valid,
             is_scam: false,
             is_similar_to: None,
+            organization_name: Some("App Inc.".into()),
         }
     );
+    // The organization's reviewed name, beside the verified identity.
+    assert_eq!(p.metadata.organization_name.as_deref(), Some("App Inc."));
     // The app's own description and redirect stay.
     assert_eq!(
         p.metadata.redirect.as_ref().and_then(|r| r.native.as_deref()),
@@ -411,8 +415,10 @@ async fn the_proposal_is_signed_and_the_wallet_checks_it() {
             validation: crate::VerifyValidation::Unknown,
             is_scam: true,
             is_similar_to: Some("bank.example".into()),
+            organization_name: None,
         }
     );
+    assert_eq!(p.metadata.organization_name, None);
     assert_eq!(
         serde_json::to_value(&p).unwrap()["verifyContext"],
         json!({ "validation": "UNKNOWN", "isScam": true, "isSimilarTo": "bank.example" })

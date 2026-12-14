@@ -560,6 +560,7 @@ impl SignClient {
                 url: String::new(),
                 icons: vec![],
                 redirect: None,
+                organization_name: None,
             })
             .with_identity(&identity);
         let rec = WalletProp {
@@ -1703,10 +1704,12 @@ impl Inner {
                 return Err(bad("malformed approval"));
             }
             let result = &rpc.value["result"];
-            let metadata: Metadata = crate::protocol::ijson::from_value::<
+            let mut metadata: Metadata = crate::protocol::ijson::from_value::<
                 Metadata,
             >(&result["metadata"])
             .ok_or_else(|| bad("metadata"))?;
+            // Only a verified statement sets it, never a peer.
+            metadata.organization_name = None;
             Ok((
                 ConnRecord {
                     id: id.into(),

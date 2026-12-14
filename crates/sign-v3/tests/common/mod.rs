@@ -79,6 +79,7 @@ pub fn meta(name: &str) -> Metadata {
         url: format!("https://{name}.example"),
         icons: vec![],
         redirect: None,
+        organization_name: None,
     }
 }
 
