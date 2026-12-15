@@ -31,8 +31,6 @@ uniffi_build.workspace = true
 yttrium = { path = "../yttrium", default-features = false, features = ["uniffi"] }
 uniffi = { workspace = true, features = ["tokio", "cli"] }
 pay-api = { path = "../pay-api", optional = true }
-openssl = { version = "0.10", features = ["vendored"] }
-openssl-sys = { version = "0.9.103", features = ["vendored"] }
 relay_rpc.workspace = true
 alloy.workspace = true
 
@@ -56,7 +54,3 @@ thiserror.workspace = true
 [[bin]]
 name = "uniffi-bindgen"
 path = "uniffi-bindgen.rs"
-
-[package.metadata.cargo-udeps.ignore]
-# These crates are needed for Linux builds, but will give unused deps error when built on macOS
-normal = ["openssl", "openssl-sys"]

@@ -26,7 +26,12 @@ full = ["all_platforms", "all_clients", "all_namespaces", "native"]
 all_platforms = ["android", "ios", "wasm"]
 ios = ["uniffi", "uniffi-native-tls"]
 android = ["uniffi", "uniffi-rustls", "dep:jni"]
-android-full = ["android", "native", "dep:rustls-platform-verifier"]
+android-full = [
+    "android",
+    "native",
+    "dep:rustls-platform-verifier",
+    "dep:openssl-sys",
+]
 uniffi = [
     "dep:uniffi",
     "dep:uniffi_macros",
@@ -264,6 +269,8 @@ url = { workspace = true, features = ["serde"] }
 
 # TLS platform verifier for Android
 rustls-platform-verifier = { version = "0.6", optional = true }
+# `native` uses native-tls, which needs OpenSSL built from source on Android
+openssl-sys = { version = "0.9.103", optional = true, features = ["vendored"] }
 jni = { version = "0.21", optional = true }
 
 # Tiny dependency, could copy source. Pinning to exact version to avoid supply-chain attacks.
