@@ -1,0 +1,159 @@
+name: Full release build
+
+# Builds everything the release workflows build (every Android ABI, every iOS
+# slice, LTO release profiles) without publishing anything. ci.yml only builds
+# arm64 without LTO, so this catches release-only breakage close to the commit
+# that caused it. Run it manually before a release.
+
+on:
+  schedule:
+    - cron: "0 4 * * 1" # Mondays 04:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  changes:
+    name: Check for new commits
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      # Scheduled runs are skipped when the last successful run already built
+      # this commit. Manual runs always build.
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          last_sha=$(gh api \
+            "repos/${{ github.repository }}/actions/workflows/full-build.yml/runs?branch=${{ github.ref_name }}&status=success&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // ""')
+          if [ "$last_sha" = "${{ github.sha }}" ]; then
+            echo "No new commits since the last successful run ($last_sha)"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Mirrors release-swift.yml / release-swift-utils.yml
+  swift_xcframework:
+    name: Swift XCFramework - ${{ matrix.variant }}
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
+    runs-on: macos-15-xlarge
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: core
+            make_target: build-xcframework
+            xcframework_dir: target/ios
+            swift_sources: platforms/swift/Sources/Yttrium
+          - variant: utils
+            make_target: build-utils-xcframework
+            xcframework_dir: target/ios-utils
+            swift_sources: platforms/swift/Sources/YttriumUtils
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - run: rustup update stable && rustup default stable
+      - name: Select Xcode 16.4
+        run: sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+      - run: make ${{ matrix.make_target }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: full-xcframework-${{ matrix.variant }}
+          path: |
+            ${{ matrix.xcframework_dir }}/
+            ${{ matrix.swift_sources }}/yttrium.swift
+          if-no-files-found: error
+          retention-days: 1
+
+  swift_package:
+    name: Swift Package - Xcode ${{ matrix.xcode }}
+    needs: swift_xcframework
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - xcode: "16.4"
+            runner: macos-15-xlarge
+          - xcode: "26.6"
+            runner: macos-26-xlarge
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: full-xcframework-*
+          merge-multiple: true
+      - name: Select Xcode ${{ matrix.xcode }}
+        run: sudo xcode-select -s /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
+      - run: make CONFIG=debug build-swift-apple-platforms
+      - run: make CONFIG=debug build-swift-utils-apple-platforms
+
+  # Mirrors release-kotlin-all.yml
+  kotlin:
+    name: Kotlin ${{ matrix.variant.name }} - ${{ matrix.target }}
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-linux-android
+          - armv7-linux-androideabi
+          - i686-linux-android
+          - x86_64-linux-android
+        variant:
+          - name: yttrium
+            profile: uniffi-release-kotlin
+            features: "android,erc6492_client,pay,uniffi/cli"
+          - name: yttrium-utils
+            profile: uniffi-release-kotlin
+            features: "android,yttrium/android-full,chain_abstraction_client,solana,stacks,sui,ton,tron,eip155,uniffi/cli"
+          - name: yttrium-wcpay
+            profile: uniffi-release-kotlin-wcpay
+            features: "android,pay,uniffi/cli"
+    env:
+      CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections"
+      CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections"
+      CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections"
+      CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections"
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          rustup update stable && rustup default stable
+          rustup target add ${{ matrix.target }}
+      - uses: android-actions/setup-android@v4
+        with:
+          api-level: 35
+          build-tools: 35.0.0
+          ndk-version: 28.2.13676358
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: Build ${{ matrix.variant.name }} for ${{ matrix.target }}
+        run: |
+          cargo ndk -t ${{ matrix.target }} build \
+            --profile=${{ matrix.variant.profile }} \
+            --no-default-features \
+            --features=${{ matrix.variant.features }} \
+            -p kotlin-ffi
