@@ -194,7 +194,8 @@ jobs:
             profile: uniffi-release-kotlin
             lib_suffix: ""
           - name: yttrium-utils
-            features: "android,chain_abstraction_client,solana,stacks,sui,ton,tron,eip155,uniffi/cli"
+            # Same feature set as release-kotlin-utils.yml
+            features: "android,yttrium/android-full,chain_abstraction_client,solana,stacks,sui,ton,tron,eip155,uniffi/cli"
             profile: uniffi-release-kotlin
             lib_suffix: "_utils"
           - name: yttrium-wcpay
