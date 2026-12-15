@@ -163,7 +163,13 @@ sign_canary = [
 ]
 clear_signing = []
 evm_signing = ["chain_abstraction_client"]
-pay = ["dep:parking_lot", "dep:progenitor-client", "dep:rand", "dep:sha2"]
+pay = [
+    "dep:parking_lot",
+    "dep:progenitor-client",
+    "dep:progenitor-macro",
+    "dep:rand",
+    "dep:sha2",
+]
 
 # Features enabling test coverage
 test_full = [
@@ -336,7 +342,7 @@ aws-sdk-cloudwatch = { version = "1.91.0", optional = true }
 
 # Pay
 parking_lot = { version = "0.12", optional = true }
-progenitor = { workspace = true }
+progenitor-macro = { workspace = true, optional = true }
 progenitor-client = { workspace = true, optional = true }
 urlencoding = "2.1"
 

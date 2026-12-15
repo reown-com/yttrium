@@ -9835,16 +9835,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "progenitor"
-version = "0.14.0"
-source = "git+https://github.com/WalletConnect/progenitor.git?rev=604aacb0df72ee1d288942ebb85cdfa6f37a79fe#604aacb0df72ee1d288942ebb85cdfa6f37a79fe"
-dependencies = [
- "progenitor-client",
- "progenitor-impl",
- "progenitor-macro",
-]
-
-[[package]]
 name = "progenitor-client"
 version = "0.14.0"
 source = "git+https://github.com/WalletConnect/progenitor.git?rev=604aacb0df72ee1d288942ebb85cdfa6f37a79fe#604aacb0df72ee1d288942ebb85cdfa6f37a79fe"
@@ -17476,8 +17466,8 @@ dependencies = [
  "p256",
  "parking_lot",
  "pay-api",
- "progenitor",
  "progenitor-client",
+ "progenitor-macro",
  "quinn",
  "rand 0.8.5",
  "relay_rpc",
