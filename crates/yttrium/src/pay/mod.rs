@@ -1,15 +1,15 @@
-// The macro emits `use progenitor::progenitor_client;`. Depending on the
-// `progenitor` facade instead would link its codegen deps into the binary.
-mod progenitor {
-    pub use progenitor_client;
-}
-
 progenitor_macro::generate_api!(
     spec = "src/pay/openapi.json",
     interface = Builder,
     tags = Separate,
     derives = [PartialEq],
 );
+
+// The macro emits `use progenitor::progenitor_client;`. Depending on the
+// `progenitor` facade instead would link its codegen deps into the binary.
+mod progenitor {
+    pub use progenitor_client;
+}
 
 mod error_reporting;
 mod observability;
