@@ -164,6 +164,13 @@ inherits = "profile11"
 [profile.uniffi-release-kotlin-wcpay]
 inherits = "profile11-wcpay"
 
+# ci.yml only (PRs and main): same as the Kotlin release profiles but without
+# LTO
+[profile.kotlin-ci]
+inherits = "profile11"
+lto = false
+codegen-units = 16
+
 [profile.uniffi-release-swift]
 inherits = "profile9"
 
@@ -178,6 +185,13 @@ codegen-units = 1
 lto = true
 strip = true
 panic = "abort"
+
+# ci.yml only (PRs and main): same as xcframework-release but without LTO, to
+# check that the XCFrameworks build and link without the long LTO step
+[profile.xcframework-ci]
+inherits = "xcframework-release"
+lto = false
+codegen-units = 16
 
 [profile.uniffi-release-iter1] # first iteration, changes opt-level to 3
 inherits = "release-base"

@@ -5,7 +5,10 @@ set -u
 
 PACKAGE_NAME="yttrium"
 FEATURES="ios,pay"
-PROFILE="xcframework-release"
+# CI overrides: XCFRAMEWORK_PROFILE selects a cargo profile, and
+# XCFRAMEWORK_DEVICE_ONLY=1 skips the simulator slices.
+PROFILE="${XCFRAMEWORK_PROFILE:-xcframework-release}"
+DEVICE_ONLY="${XCFRAMEWORK_DEVICE_ONLY:-0}"
 # Pinned nightly: allocative 0.3.4 (via sui-sdk -> starlark) fails to compile
 # on newer nightlies where `!` and `Infallible` impls conflict (E0119).
 # Remove the pin once starlark/allocative ship a fix.
@@ -44,6 +47,10 @@ build_rust_libraries() {
   unset IPHONEOS_DEPLOYMENT_TARGET
   unset CFLAGS_aarch64_apple_ios
   unset RUSTFLAGS
+
+  if [ "$DEVICE_ONLY" = "1" ]; then
+    return
+  fi
 
   #### Building for x86_64-apple-ios (Simulator on Intel Macs) ####
   echo "Building for x86_64-apple-ios..."
@@ -171,9 +178,19 @@ build_xcframework() {
     cp target/uniffi-xcframework-staging/yttriumFFI.modulemap target/uniffi-xcframework-staging/simulator/Headers/yttriumFFI/module.modulemap || true
   fi
 
+  local libraries=(
+    -library "target/aarch64-apple-ios/$PROFILE/lib$1.a"
+    -headers target/uniffi-xcframework-staging/device/Headers
+  )
+  if [ "$DEVICE_ONLY" != "1" ]; then
+    libraries+=(
+      -library "$fat_simulator_lib_dir/lib$1.a"
+      -headers target/uniffi-xcframework-staging/simulator/Headers
+    )
+  fi
+
   xcodebuild -create-xcframework \
-      -library "target/aarch64-apple-ios/$PROFILE/lib$1.a" -headers target/uniffi-xcframework-staging/device/Headers \
-      -library "$fat_simulator_lib_dir/lib$1.a" -headers target/uniffi-xcframework-staging/simulator/Headers \
+      "${libraries[@]}" \
       -output "target/ios/lib$1.xcframework"
 }
 
@@ -198,13 +215,17 @@ copy_swift_sources() {
 # Add the nightly toolchain with rust-src component (required for -Z build-std)
 rustup toolchain install $NIGHTLY_TOOLCHAIN --component rust-src
 rustup target add aarch64-apple-ios --toolchain $NIGHTLY_TOOLCHAIN
-rustup target add x86_64-apple-ios --toolchain $NIGHTLY_TOOLCHAIN
-rustup target add aarch64-apple-ios-sim --toolchain $NIGHTLY_TOOLCHAIN
+if [ "$DEVICE_ONLY" != "1" ]; then
+  rustup target add x86_64-apple-ios --toolchain $NIGHTLY_TOOLCHAIN
+  rustup target add aarch64-apple-ios-sim --toolchain $NIGHTLY_TOOLCHAIN
+fi
 
 # Execute the build steps
 build_rust_libraries
 generate_ffi $PACKAGE_NAME
 patch_swift_for_swift6
-create_fat_simulator_lib $PACKAGE_NAME
+if [ "$DEVICE_ONLY" != "1" ]; then
+  create_fat_simulator_lib $PACKAGE_NAME
+fi
 build_xcframework $PACKAGE_NAME
 copy_swift_sources
