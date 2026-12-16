@@ -9,11 +9,14 @@ env:
   CARGO_TERM_COLOR: always
   VERSION: ${{ github.event.inputs.version || '0.0.1' }}
   TARGET_BRANCH: ${{ github.ref_name }}
+  # Same pinned nightly as scripts/build-xcframework.sh: -Z build-std rebuilds
+  # std for size and drops the panic/backtrace machinery from the .so
+  NIGHTLY_TOOLCHAIN: nightly-2026-02-03
   # Use target-specific RUSTFLAGS to avoid affecting host builds
-  CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections"
-  CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections"
-  CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections"
-  CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections"
+  CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections -Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none"
+  CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections -Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none"
+  CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections -Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none"
+  CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS: "-C link-arg=-Wl,--gc-sections -Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none"
 permissions:
   contents: write
 jobs:
@@ -31,6 +34,8 @@ jobs:
           target: ${{ matrix.target }}
           override: true
           components: rust-src
+      - name: Install nightly toolchain for -Z build-std
+        run: rustup toolchain install "$NIGHTLY_TOOLCHAIN" --profile minimal --component rust-src
       - name: Set up Java
         uses: actions/setup-java@v5
         with:
@@ -44,11 +49,13 @@ jobs:
           ndk-version: 28.2.13676358
       - name: Install cargo-ndk
         run: |
-          cargo install cargo-ndk --locked
+          cargo install cargo-ndk@4.1.2 --locked
       - name: Build Rust library (wcpay feature set)
         run: |
-          cargo ndk -t ${{ matrix.target }} build \
+          cargo +"$NIGHTLY_TOOLCHAIN" ndk -t ${{ matrix.target }} build \
             --profile=uniffi-release-kotlin-wcpay \
+            -Z build-std=std,panic_abort \
+            -Z build-std-features=optimize_for_size \
             --no-default-features \
             --features=android,pay,uniffi/cli \
             -p kotlin-ffi

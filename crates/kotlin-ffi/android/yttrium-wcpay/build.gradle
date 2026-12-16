@@ -1,6 +1,10 @@
 android {
     namespace "com.reown.yttrium.wcpay.uniffi"
 
+    defaultConfig {
+        consumerProguardFiles "consumer-rules.pro"
+    }
+
     sourceSets {
         main {
             kotlin.srcDirs = [
