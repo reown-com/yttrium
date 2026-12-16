@@ -49,7 +49,7 @@ jobs:
           ndk-version: 28.2.13676358
       - name: Install cargo-ndk
         run: |
-          cargo install cargo-ndk --locked
+          cargo install cargo-ndk@4.1.2 --locked
       - name: Build Rust library (wcpay feature set)
         run: |
           cargo +"$NIGHTLY_TOOLCHAIN" ndk -t ${{ matrix.target }} build \

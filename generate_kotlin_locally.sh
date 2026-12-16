@@ -26,6 +26,8 @@ UTILS_FEATURES="android,chain_abstraction_client,solana,stacks,sui,ton,tron,eip1
 WCPAY_FEATURES="android,pay,uniffi/cli"
 PROFILE="uniffi-release-kotlin"
 WCPAY_PROFILE="uniffi-release-kotlin-wcpay"
+# Same pinned nightly as release-kotlin-wcpay.yml and scripts/build-xcframework.sh
+NIGHTLY_TOOLCHAIN="nightly-2026-02-03"
 OUTPUT_ROOT="build/kotlin-artifacts"
 GEN_ROOT="crates/kotlin-ffi/android/build/generated"
 TARGETS=("aarch64-linux-android" "armv7-linux-androideabi" "i686-linux-android" "x86_64-linux-android")
@@ -310,7 +312,7 @@ build_wcpay_variant() {
     CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS="$size_flags" \
     CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS="$size_flags" \
     CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="$size_flags" \
-    cargo +nightly-2026-02-03 ndk -t armv7-linux-androideabi -t aarch64-linux-android -t i686-linux-android -t x86_64-linux-android build \
+    cargo +"$NIGHTLY_TOOLCHAIN" ndk -t armv7-linux-androideabi -t aarch64-linux-android -t i686-linux-android -t x86_64-linux-android build \
         --profile="$WCPAY_PROFILE" \
         -Z build-std=std,panic_abort \
         -Z build-std-features=optimize_for_size \
