@@ -5,6 +5,12 @@ progenitor::generate_api!(
     derives = [PartialEq],
 );
 
+// Stands in for the `progenitor` facade crate, which would link its codegen
+// deps into the binary. The macro emits `use progenitor::progenitor_client;`.
+mod progenitor {
+    pub use {progenitor_client, progenitor_macro::generate_api};
+}
+
 mod error_reporting;
 mod observability;
 

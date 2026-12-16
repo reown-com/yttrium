@@ -26,7 +26,12 @@ full = ["all_platforms", "all_clients", "all_namespaces", "native"]
 all_platforms = ["android", "ios", "wasm"]
 ios = ["uniffi", "uniffi-native-tls"]
 android = ["uniffi", "uniffi-rustls", "dep:jni"]
-android-full = ["android", "native", "dep:rustls-platform-verifier"]
+android-full = [
+    "android",
+    "native",
+    "dep:rustls-platform-verifier",
+    "dep:openssl-sys",
+]
 uniffi = [
     "dep:uniffi",
     "dep:uniffi_macros",
@@ -163,7 +168,13 @@ sign_canary = [
 ]
 clear_signing = []
 evm_signing = ["chain_abstraction_client"]
-pay = ["dep:parking_lot", "dep:progenitor-client", "dep:rand", "dep:sha2"]
+pay = [
+    "dep:parking_lot",
+    "dep:progenitor-client",
+    "dep:progenitor-macro",
+    "dep:rand",
+    "dep:sha2",
+]
 
 # Features enabling test coverage
 test_full = [
@@ -258,6 +269,8 @@ url = { workspace = true, features = ["serde"] }
 
 # TLS platform verifier for Android
 rustls-platform-verifier = { version = "0.6", optional = true }
+# `native` uses native-tls, which needs OpenSSL built from source on Android
+openssl-sys = { version = "0.9.103", optional = true, features = ["vendored"] }
 jni = { version = "0.21", optional = true }
 
 # Tiny dependency, could copy source. Pinning to exact version to avoid supply-chain attacks.
@@ -336,7 +349,7 @@ aws-sdk-cloudwatch = { version = "1.91.0", optional = true }
 
 # Pay
 parking_lot = { version = "0.12", optional = true }
-progenitor = { workspace = true }
+progenitor-macro = { workspace = true, optional = true }
 progenitor-client = { workspace = true, optional = true }
 urlencoding = "2.1"
 

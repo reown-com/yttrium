@@ -7347,8 +7347,6 @@ dependencies = [
  "alloy",
  "eyre",
  "log",
- "openssl",
- "openssl-sys",
  "pay-api",
  "relay_rpc",
  "reqwest 0.12.28",
@@ -9832,16 +9830,6 @@ dependencies = [
  "syn 2.0.117",
  "version_check",
  "yansi",
-]
-
-[[package]]
-name = "progenitor"
-version = "0.14.0"
-source = "git+https://github.com/WalletConnect/progenitor.git?rev=604aacb0df72ee1d288942ebb85cdfa6f37a79fe#604aacb0df72ee1d288942ebb85cdfa6f37a79fe"
-dependencies = [
- "progenitor-client",
- "progenitor-impl",
- "progenitor-macro",
 ]
 
 [[package]]
@@ -17473,11 +17461,12 @@ dependencies = [
  "jni",
  "jsonwebtoken 10.3.0",
  "num-bigint 0.4.6",
+ "openssl-sys",
  "p256",
  "parking_lot",
  "pay-api",
- "progenitor",
  "progenitor-client",
+ "progenitor-macro",
  "quinn",
  "rand 0.8.5",
  "relay_rpc",
