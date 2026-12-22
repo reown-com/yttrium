@@ -56,6 +56,19 @@ struct ErrorProperties {
     trace: String,
 }
 
+/// Truncates the trace to at most `MAX_TRACE_LENGTH` bytes to limit data
+/// exposure, cutting on a char boundary so multibyte UTF-8 never panics.
+fn truncate_trace(trace: &str) -> String {
+    if trace.len() <= MAX_TRACE_LENGTH {
+        return trace.to_string();
+    }
+    let mut end = MAX_TRACE_LENGTH;
+    while !trace.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...[truncated]", &trace[..end])
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn report_error(
     http_client: &HttpClient,
@@ -78,12 +91,7 @@ pub(crate) fn report_error(
     }
     LAST_REPORT_MS.store(now_ms, Ordering::Relaxed);
 
-    // Truncate trace to limit data exposure
-    let sanitized_trace = if trace.len() > MAX_TRACE_LENGTH {
-        format!("{}...[truncated]", &trace[..MAX_TRACE_LENGTH])
-    } else {
-        trace.to_string()
-    };
+    let sanitized_trace = truncate_trace(trace);
 
     let event = ErrorEvent {
         event_id: Uuid::new_v4().to_string(),
@@ -179,6 +187,56 @@ mod tests {
         );
         assert_eq!(error_type_name(&TestError::Timeout), "Timeout");
         assert_eq!(error_type_name(&TestError::Custom { code: 1 }), "Custom");
+    }
+
+    #[test]
+    fn test_truncate_trace_short() {
+        assert_eq!(truncate_trace("short trace"), "short trace");
+        assert_eq!(truncate_trace(""), "");
+    }
+
+    #[test]
+    fn test_truncate_trace_exactly_max_length() {
+        let trace = "a".repeat(MAX_TRACE_LENGTH);
+        assert_eq!(truncate_trace(&trace), trace);
+    }
+
+    #[test]
+    fn test_truncate_trace_ascii_over_max_length() {
+        let trace = "a".repeat(MAX_TRACE_LENGTH + 1);
+        assert_eq!(
+            truncate_trace(&trace),
+            format!("{}...[truncated]", "a".repeat(MAX_TRACE_LENGTH))
+        );
+    }
+
+    #[test]
+    fn test_truncate_trace_two_byte_char_at_boundary() {
+        // "ñ" is 2 bytes and occupies bytes 499..501, so byte 500 is
+        // inside it.
+        let trace = format!("{}ñ{}", "a".repeat(499), "b".repeat(10));
+        assert!(!trace.is_char_boundary(MAX_TRACE_LENGTH));
+        assert_eq!(
+            truncate_trace(&trace),
+            format!("{}...[truncated]", "a".repeat(499))
+        );
+    }
+
+    #[test]
+    fn test_truncate_trace_emoji_at_boundary() {
+        // "🦀" is 4 bytes and occupies bytes 498..502.
+        let trace = format!("{}🦀{}", "a".repeat(498), "b".repeat(10));
+        assert!(!trace.is_char_boundary(MAX_TRACE_LENGTH));
+        let truncated = truncate_trace(&trace);
+        assert_eq!(truncated, format!("{}...[truncated]", "a".repeat(498)));
+    }
+
+    #[test]
+    fn test_truncate_trace_all_multibyte() {
+        let trace = "ñ".repeat(MAX_TRACE_LENGTH);
+        let truncated = truncate_trace(&trace);
+        let kept = truncated.strip_suffix("...[truncated]").unwrap();
+        assert_eq!(kept, "ñ".repeat(MAX_TRACE_LENGTH / 2));
     }
 
     #[test]
