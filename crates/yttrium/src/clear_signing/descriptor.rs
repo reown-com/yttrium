@@ -206,7 +206,8 @@ fn normalize_signature_key(signature: &str) -> Option<String> {
     let open_paren = signature.find('(')?;
     let close_paren = signature.rfind(')')?;
     let name = signature[..open_paren].trim();
-    let params = &signature[open_paren + 1..close_paren];
+    // `get` returns None when `)` comes before `(` instead of panicking.
+    let params = signature.get(open_paren + 1..close_paren)?;
     let mut types = Vec::new();
     if !params.trim().is_empty() {
         for param in params.split(',') {
@@ -793,5 +794,23 @@ mod tests {
     fn test_native_token_key_unsupported_chain() {
         let result = native_token_key(999);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn normalize_signature_key_strips_param_names() {
+        assert_eq!(
+            normalize_signature_key(" transfer(address to, uint256 amount) "),
+            Some("transfer(address,uint256)".to_string())
+        );
+        assert_eq!(normalize_signature_key("foo()"), Some("foo()".to_string()));
+    }
+
+    #[test]
+    fn normalize_signature_key_rejects_malformed_signatures() {
+        assert_eq!(normalize_signature_key(")foo("), None);
+        assert_eq!(normalize_signature_key(")("), None);
+        assert_eq!(normalize_signature_key("foo("), None);
+        assert_eq!(normalize_signature_key("foo)"), None);
+        assert_eq!(normalize_signature_key("foo"), None);
     }
 }
