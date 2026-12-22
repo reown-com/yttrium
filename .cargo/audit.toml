@@ -12,26 +12,31 @@ ignore = [
     "RUSTSEC-2024-0437",
     # rsa: timing sidechannel, transitive via sui-sdk (git pin) -> fastcrypto
     "RUSTSEC-2023-0071",
-    # rustls-webpki 0.101.7 (name constraints + CRL parse panics). Inactive:
-    # a pinned-but-uncompiled optional transitive of aws-smithy-http-client's
-    # legacy-rustls-ring feature, which nothing in our manifests enables. Real
-    # builds resolve to rustls 0.23 -> the patched rustls-webpki 0.103.13.
-    "RUSTSEC-2026-0098",
-    "RUSTSEC-2026-0099",
-    "RUSTSEC-2026-0104",
     # mysten-metrics: malicious crates.io name-squat (removed). False positive --
     # ours is the official Sui git pin (mystenlabs/sui@f9c8d50), not crates.io.
     "RUSTSEC-2026-0107",
-    # h2 0.3 (unbounded empty DATA frames): transitive via aws-smithy-http-client's
-    # hyper-0.14 client; no patched 0.3.x exists (fix is 0.4.16, which our h2 0.4
-    # line is on). DoS vector needs a malicious HTTP/2 peer; the AWS SDK client
-    # only talks to AWS endpoints. Drop when aws-smithy moves off hyper 0.14
-    # (newer aws-smithy requires Rust 1.94 > our 1.91 MSRV).
-    "RUSTSEC-2026-0258",
     # quick-xml 0.37 (duplicate-attribute quadratic scan + unbounded namespace
     # allocation): transitive via sui-sdk (git pin) -> object_store 0.11, which
     # caps at quick-xml 0.37; fix is 0.41 via object_store >=0.12, i.e. a Sui
     # rev bump. XML path is object_store's S3/Azure listing, which we never use.
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
+    # aws-smithy-json <0.62.7 (unbounded recursion skipping unknown keys):
+    # server-side DoS against smithy-rs generated servers. We only use the AWS
+    # SDK as a client, behind the internal `sign_canary` feature (CloudWatch
+    # metrics), parsing responses from AWS endpoints. The fix is on the 0.62
+    # line, which needs a newer aws-sdk (Rust >=1.94 > our 1.91 MSRV).
+    "RUSTSEC-2026-0661",
+    # crypto-bigint 0.4/0.5 (timing variability in "constant-time" ops): fixed
+    # only in 0.7.x. Pulled via elliptic-curve 0.12/0.13 (k256 in alloy, Sui's
+    # bip32); moving needs elliptic-curve 0.14 across alloy and a Sui rev bump.
+    # Exploiting it needs a local timing/microarchitectural side channel on
+    # the signing device.
+    "RUSTSEC-2026-0387",
+    # curve25519-dalek 4.1.3 (wrong scalar mult in the AVX-512 backend): only
+    # reachable on x86_64 builds made with nightly running on an AVX-512 CPU.
+    # Shipped mobile libraries are ARM; x86_64 slices only run in simulators
+    # and emulators. No 4.x fix; pulled via ed25519-dalek 2 in relay_rpc (git
+    # pin) and the Solana crates. Our direct x25519-dalek is on the fixed 5.1.
+    "RUSTSEC-2026-0620",
 ]
