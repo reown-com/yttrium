@@ -1511,6 +1511,17 @@ fn extract_payment_id(
         get_query_param(url, "pid").or_else(|| get_path(url))
     }
 
+    // Wallet links can wrap a `wc:` URI, e.g. https://wallet.com/wc?uri=wc:...
+    fn get_nested_wc_uri(url: &Url) -> Option<String> {
+        url.query_pairs()
+            .map(|(_, v)| v.into_owned())
+            .find(|v| Url::parse(v).is_ok_and(|u| u.scheme() == "wc"))
+    }
+
+    fn is_bare_payment_id(s: &str) -> bool {
+        !s.contains(['/', ':', '?', '&', '=', '%'])
+    }
+
     fn process_url(url_str: &str) -> Option<String> {
         let url = Url::parse(url_str).ok()?;
 
@@ -1527,6 +1538,8 @@ fn extract_payment_id(
             "http" | "https" => {
                 if is_wc_pay_host(url.host_str()) {
                     extract_from_wc_pay_url(&url)
+                } else if let Some(wc_uri) = get_nested_wc_uri(&url) {
+                    process_url(&wc_uri)
                 } else {
                     Some(urlencoding::encode(url_str).into_owned())
                 }
@@ -1550,15 +1563,14 @@ fn extract_payment_id(
         return Ok(id);
     }
 
-    // Bare payment ID (no URL scheme)
-    if !payment_link.contains('/') {
+    // Bare payment ID (no URL scheme or parameters)
+    if is_bare_payment_id(payment_link) {
         return Ok(payment_link.to_string());
     }
 
-    Err(GetPaymentOptionsError::InvalidRequest(format!(
-        "unsupported payment link format: '{}'",
-        payment_link
-    )))
+    Err(GetPaymentOptionsError::InvalidRequest(
+        "unsupported payment link format".to_string(),
+    ))
 }
 
 fn map_payment_options_error(
@@ -2133,6 +2145,38 @@ mod tests {
             )
             .unwrap(),
             "https%3A%2F%2Fevil.pay.walletconnect.com.attacker.com%2F%3Fpid%3Dpay_123"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_extract_payment_id_rejects_unsupported_formats() {
+        for link in [
+            "wc:abc123@2?relay-protocol=irn&symKey=xyz",
+            "wc:abc123@2?relay-protocol=irn&symKey=xyz&pay=",
+            "wc:abc123@2?relay-protocol=irn&symKey=xyz&pay=pay_123",
+            "wc%3Aabc123%402%3Frelay-protocol%3Dirn%26symKey%3Dxyz",
+            "wc%253Aabc123%25402%253Frelay-protocol%253Dirn%2526symKey%253Dxyz",
+            "abc123@2?relay-protocol=irn&symKey=xyz",
+            "https://example.com/wc?uri=wc:abc123@2?relay-protocol=irn&symKey=xyz",
+            "https://example.com/wc?uri=wc%3Aabc123%402%3Frelay-protocol%3Dirn%26symKey%3Dxyz",
+        ] {
+            let err = extract_payment_id(link).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    GetPaymentOptionsError::InvalidRequest(message)
+                        if message == "unsupported payment link format"
+                ),
+                "unexpected error for {link}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_extract_payment_id_wallet_link_with_wc_uri() {
+        assert_eq!(
+            extract_payment_id("https://example.com/wc?uri=wc%3Aabc123%402%3Frelay-protocol%3Dirn%26symKey%3Dxyz%26pay%3Dhttps%253A%252F%252Fpay.walletconnect.com%252F%253Fpid%253Dpay_123").unwrap(),
+            "pay_123"
         );
     }
 
